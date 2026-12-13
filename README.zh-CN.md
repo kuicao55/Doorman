@@ -1,8 +1,8 @@
 # 门房 · Doorman
 
-定时跑脚本，脚本给绿灯才叫 agent。
+定时跑脚本，脚本给绿灯才叫 agent；也可以不要脚本，直接定时叫 agent，兼容 Paseo 内置 schedules。
 
-大多数定时任务到点就唤醒一个 AI 会话，哪怕根本没有活。Doorman 把「便宜的问题」和「贵的动作」分开：脚本用一个很小的 JSON 回答「现在有没有活」，只有 `launch: true` 才起 agent。没活的运行只是一个短命进程。
+大多数定时任务到点就唤醒一个 AI 会话，哪怕根本没有活。Doorman 把「便宜的问题」和「贵的动作」分开：脚本用一个很小的 JSON 回答「现在有没有活」，只有 `launch: true` 才起 agent。没活的运行只是一个短命进程。**agent** 模式的 job 完全不跑脚本，到点直接把固定 prompt 发给 agent。
 
 ## 工作方式
 
@@ -46,15 +46,25 @@ paseo plugin install /path/to/Doorman
 
 - **任务列表** — 名称、计划、下次运行、上次结果和一行原因。侧栏红点表示有 job 在失败，
   打开界面即清除。
-- **任务详情** — 状态、最近 20 次运行（每次一根细条）、运行输出、脚本、项目、agent、
-  超时。**Run now** 立即跑一次脚本闸门。
-- **新建任务** — 名称、项目、脚本（可在 daemon 主机上浏览文件）、计划、agent。选
-  `.py`、`.sh`、`.js` 或 `.rb` 会自动配上解释器。Advanced 里放环境变量、超时、时区和
-  自定义 provider/model。
+- **任务详情** — 状态、最近 20 次运行（每次一根细条）、运行输出、脚本或 prompt、项目、
+  agent、时间窗和超时。**Run now** 立即跑一次。
+- **新建任务** — 名称、每次运行做什么、项目、脚本（可在 daemon 主机上浏览文件）、计划、
+  agent。选 `.py`、`.sh`、`.js` 或 `.rb` 会自动配上解释器。Advanced 里放环境变量、超时、
+  时区和自定义 provider/model。
 - **Agent** — 选一个 Paseo 里保存的 agent profile，复用它的 provider、model、mode、
   thinking、options 和 system prompt；也可以选 **Custom provider** 自己填。
 
-## 脚本契约
+## 运行模式
+
+每个 job 到点时做两件事之一：
+
+- **跑脚本（闸门）** — 默认模式，由脚本决定要不要起 agent。
+- **直接起 agent** — job 保存一段 prompt，到点直接发给 agent，中间没有进程。这和 Paseo
+  内置 schedule 的形状一样：选项目、选 agent、定时发 prompt。
+
+两种模式共用定时、时间窗、目标和运行历史。
+
+## 脚本契约（闸门模式）
 
 一条 job 就是一条命令加参数，**不经过 shell**。命令和 Doorman 的唯一接口是退出码加 stdout 上的一个 JSON：
 
@@ -100,6 +110,7 @@ python3 examples/gate.py /tmp/doorman-demo-trigger     # launch
 
 - **Cron** — 5 段：分、时、日、月、周。每段支持 `*`、`a-b`、`*/n`、`a-b/n`、逗号列表、单个数字。不支持秒、名字（`jan`/`mon`）、无基数的 `n/step`、`L`/`#`/`W`。日与周两个字段都被限制时取**或**；只要有一个是 `*` 就取**与**。时区用 job 的 IANA 名（默认 daemon 本地），和 Paseo 一样逐分钟找下一个匹配点。
 - **固定间隔** — `every` 若干毫秒。错过的间隔往后滚，不会一次补一堆。
+- **每日时间窗** — 可选的本地时间范围（`"window": {"startMinute": 360, "endMinute": 1380}` 表示 06:00–23:00）。两端都算在内；起点晚于终点表示跨午夜。固定间隔的 job 每天从窗口开启时重新起算，cron 在窗口外的匹配点直接跳过。时间窗和 cron 用同一个 IANA 时区；`null` 表示全天运行。
 
 ### 占位符与迁移
 
@@ -107,7 +118,7 @@ python3 examples/gate.py /tmp/doorman-demo-trigger     # launch
 
 ### 目标
 
-- `{ "kind": "new", "profileId": "<id>" }` — 用 Paseo 里保存的 agent profile 起新 agent。Doorman 复制 profile 的 provider、model、mode、thinking、options 和 system prompt，再填入脚本给的 prompt。profile 必须存在于这台 daemon；`profileName` 只用于显示，`cwd` 默认用 job 的工作目录。
+- `{ "kind": "new", "profileId": "<id>" }` — 用 Paseo 里保存的 agent profile 起新 agent。Doorman 复制 profile 的 provider、model、mode、thinking、options 和 system prompt，再填入 prompt（闸门模式用脚本给的，agent 模式用 `agentPrompt`）。profile 必须存在于这台 daemon；`profileName` 只用于显示，`cwd` 默认用 job 的工作目录。
 - `{ "kind": "new", "provider": "pi" }` — 不用 profile，直接起新 agent。`provider` 可以写成 `provider/model`；只写 provider 时，Doorman 会向 daemon 要该 provider 的模型列表并取第一个，除非 job 指定了 `model`。agent 会带上 label `doorman/job=<job id>` 和 metadata `{ jobId, runId }`。可选「archive previous」会归档这条 job 上一轮起的 agent。
 - `{ "kind": "agent", "id": "<agent id>" }` — 给已有 agent 发一条。消息排在它当前轮之后（`activeTurnBehavior: "queue"`），绝不打断。
 

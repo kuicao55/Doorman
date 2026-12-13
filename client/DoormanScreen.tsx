@@ -27,6 +27,7 @@ import {
   StateRpc,
   newJobId,
   type BrowseResult,
+  type DailyWindow,
   type Job,
   type JobRuntime,
   type JobTarget,
@@ -188,6 +189,30 @@ function nextText(nextRunAt: number | null, now: number): string {
 
 function lastText(lastRunAt: number | null, now: number): string {
   return lastRunAt === null ? "never run" : `last ${relative(lastRunAt, now)}`;
+}
+
+function clockText(minuteOfDay: number): string {
+  const hour = Math.floor(minuteOfDay / 60);
+  const minute = minuteOfDay % 60;
+  return `${pad(hour)}:${pad(minute)}`;
+}
+
+function parseClock(text: string): number | null {
+  const match = /^(\d{1,2}):(\d{2})$/u.exec(text.trim());
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return hour * 60 + minute;
+}
+
+function windowText(window: DailyWindow | null): string {
+  return window ? `${clockText(window.startMinute)}–${clockText(window.endMinute)}` : "all day";
+}
+
+function scheduleText(job: Job): string {
+  const base = describeSchedule(job);
+  return job.window ? `${base} · ${windowText(job.window)}` : base;
 }
 
 function targetText(job: Job): string {
@@ -852,7 +877,8 @@ function JobRow({
         <StatusPill status={runtime?.lastStatus ?? null} running={runtime?.running} theme={theme} styles={styles} />
       </View>
       <Text style={styles.jobMeta} numberOfLines={1}>
-        {describeSchedule(job)} · {nextText(runtime?.nextRunAt ?? null, now)}
+        {job.mode === "agent" ? "agent · " : ""}
+        {scheduleText(job)} · {nextText(runtime?.nextRunAt ?? null, now)}
       </Text>
       <Text style={styles.jobMeta} numberOfLines={1}>
         {reason ?? lastText(runtime?.lastRunAt ?? null, now)}
@@ -919,7 +945,7 @@ function Detail({
           <StatusPill status={runtime?.lastStatus ?? null} running={runtime?.running} theme={theme} styles={styles} />
         </View>
         <Text style={styles.muted}>
-          {describeSchedule(job)} · {nextText(runtime?.nextRunAt ?? null, now)}
+          {scheduleText(job)} · {nextText(runtime?.nextRunAt ?? null, now)}
           {job.enabled ? "" : " · paused"}
         </Text>
         <Text style={styles.muted}>
@@ -965,11 +991,16 @@ function Detail({
 
       <View style={{ gap: 2 }}>
         <Text style={styles.section}>SETUP</Text>
-        <SettingLine label="Script" value={[job.command, ...job.args].join(" ")} styles={styles} />
+        {job.mode === "agent" ? (
+          <SettingLine label="Prompt" value={job.agentPrompt} styles={styles} />
+        ) : (
+          <SettingLine label="Script" value={[job.command, ...job.args].join(" ")} styles={styles} />
+        )}
         <SettingLine label="Runs in" value={job.cwd || "daemon working directory"} styles={styles} />
+        <SettingLine label="Window" value={windowText(job.window)} styles={styles} />
         <SettingLine label="Agent" value={targetText(job)} styles={styles} />
         <SettingLine label="Timeout" value={formatDuration(job.timeoutMs)} styles={styles} />
-        {job.schedule.kind === "cron" && job.timeZone ? (
+        {(job.schedule.kind === "cron" || job.window) && job.timeZone ? (
           <SettingLine label="Time zone" value={job.timeZone} styles={styles} />
         ) : null}
       </View>
@@ -1069,9 +1100,13 @@ function defaultJob(): Job {
     id: newJobId(),
     name: "",
     enabled: true,
+    mode: "script",
     schedule: { kind: "every", everyMs: 1_800_000 },
+    window: null,
     command: "",
     args: [],
+    agentPrompt: "",
+    agentTitle: "",
     cwd: "",
     env: {},
     timeoutMs: 300_000,
@@ -1128,6 +1163,13 @@ function JobForm({
   const [envValue, setEnvValue] = useState(envText(job.env));
   const [repeatText, setRepeatText] = useState(
     job.schedule.kind === "every" ? String(Math.round(job.schedule.everyMs / 60_000)) : "30",
+  );
+  const [windowEnabled, setWindowEnabled] = useState(job.window !== null);
+  const [windowStartText, setWindowStartText] = useState(
+    job.window ? clockText(job.window.startMinute) : "06:00",
+  );
+  const [windowEndText, setWindowEndText] = useState(
+    job.window ? clockText(job.window.endMinute) : "23:00",
   );
   const [advanced, setAdvanced] = useState(
     Boolean(job.cwd || Object.keys(job.env).length || job.timeZone),
@@ -1252,6 +1294,21 @@ function JobForm({
       schedule = { kind: "cron", expression };
     }
 
+    let window: DailyWindow | null = null;
+    if (windowEnabled) {
+      const startMinute = parseClock(windowStartText);
+      const endMinute = parseClock(windowEndText);
+      if (startMinute === null || endMinute === null) {
+        setError("Use 24-hour times like 06:00 and 23:00");
+        return;
+      }
+      if (startMinute === endMinute) {
+        setError("The window start and end must differ");
+        return;
+      }
+      window = { startMinute, endMinute };
+    }
+
     const args = argsText
       .split("\n")
       .map((line) => line.trim())
@@ -1281,14 +1338,21 @@ function JobForm({
       name: draft.name.trim() || "Untitled job",
       command: draft.command.trim(),
       args,
+      agentPrompt: draft.agentPrompt.trim(),
+      agentTitle: draft.agentTitle.trim(),
       env: parseEnv(envValue),
       cwd: draft.cwd.trim(),
       timeZone: draft.timeZone.trim(),
       schedule,
+      window,
       target,
     };
-    if (!next.command) {
+    if (next.mode === "script" && !next.command) {
       setError("Choose a script or enter a command");
+      return;
+    }
+    if (next.mode === "agent" && !next.agentPrompt) {
+      setError("Write the prompt the agent should receive");
       return;
     }
     const parsed = JobSchema.safeParse(next);
@@ -1466,6 +1530,29 @@ function JobForm({
       />
 
       <View style={styles.field}>
+        <Text style={styles.label}>On each run</Text>
+        <View style={styles.wrap}>
+          <Choice
+            label="Run a script (gate)"
+            active={draft.mode === "script"}
+            onPress={() => patch({ mode: "script" })}
+            styles={styles}
+          />
+          <Choice
+            label="Start an agent"
+            active={draft.mode === "agent"}
+            onPress={() => patch({ mode: "agent" })}
+            styles={styles}
+          />
+        </View>
+        <Text style={styles.small}>
+          {draft.mode === "script"
+            ? "The script decides. Only launch: true starts an agent."
+            : "No script: the schedule sends this prompt to the agent directly."}
+        </Text>
+      </View>
+
+      <View style={styles.field}>
         <Text style={styles.label}>Project</Text>
         <Pressable accessibilityRole="button" onPress={() => setView("project")} style={styles.pickerRow}>
           <Icon name="FolderGit2" size={14} color={theme.colors.foregroundMuted} />
@@ -1481,32 +1568,52 @@ function JobForm({
         </Pressable>
       </View>
 
-      <View style={styles.field}>
-        <Text style={styles.label}>Script</Text>
-        <View style={styles.row}>
-          <TextInput
-            value={draft.command}
-            onChangeText={(command) => patch({ command })}
-            placeholder="/path/to/gate.py or python3"
-            placeholderTextColor={styles.muted.color}
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={[styles.input, styles.grow]}
+      {draft.mode === "script" ? (
+        <View style={styles.field}>
+          <Text style={styles.label}>Script</Text>
+          <View style={styles.row}>
+            <TextInput
+              value={draft.command}
+              onChangeText={(command) => patch({ command })}
+              placeholder="/path/to/gate.py or python3"
+              placeholderTextColor={styles.muted.color}
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={[styles.input, styles.grow]}
+            />
+            <Button label="Browse" onPress={() => void openScriptPicker()} styles={styles} />
+          </View>
+          <Field
+            label="Arguments · one per line"
+            value={argsText}
+            onChange={setArgsText}
+            placeholder="--flag"
+            multiline
+            styles={styles}
           />
-          <Button label="Browse" onPress={() => void openScriptPicker()} styles={styles} />
+          <Text style={styles.small}>
+            The script must print JSON like {'{"launch": true, "prompt": "do the work"}'} to start an agent.
+          </Text>
         </View>
-        <Field
-          label="Arguments · one per line"
-          value={argsText}
-          onChange={setArgsText}
-          placeholder="--flag"
-          multiline
-          styles={styles}
-        />
-        <Text style={styles.small}>
-          The script must print JSON like {'{"launch": true, "prompt": "do the work"}'} to start an agent.
-        </Text>
-      </View>
+      ) : (
+        <View style={styles.field}>
+          <Field
+            label="Prompt"
+            value={draft.agentPrompt}
+            onChange={(agentPrompt) => patch({ agentPrompt })}
+            placeholder="What should the agent do?"
+            multiline
+            styles={styles}
+          />
+          <Field
+            label="Agent title · optional"
+            value={draft.agentTitle}
+            onChange={(agentTitle) => patch({ agentTitle })}
+            placeholder="defaults to the job name"
+            styles={styles}
+          />
+        </View>
+      )}
 
       <View style={styles.field}>
         <Text style={styles.label}>Schedule</Text>
@@ -1574,9 +1681,58 @@ function JobForm({
               placeholder="0 9 * * *"
               styles={styles}
             />
-            <Text style={styles.small}>minute hour day month weekday · local time</Text>
+            <Text style={styles.small}>minute hour day month weekday · job time zone</Text>
           </>
         )}
+        <View style={styles.wrap}>
+          <Choice
+            label="All day"
+            active={!windowEnabled}
+            onPress={() => setWindowEnabled(false)}
+            styles={styles}
+          />
+          <Choice
+            label="Time window"
+            active={windowEnabled}
+            onPress={() => setWindowEnabled(true)}
+            styles={styles}
+          />
+        </View>
+        {windowEnabled ? (
+          <>
+            <View style={styles.wrap}>
+              <View style={styles.grow}>
+                <Field
+                  label="From"
+                  value={windowStartText}
+                  onChange={setWindowStartText}
+                  placeholder="06:00"
+                  styles={styles}
+                />
+              </View>
+              <View style={styles.grow}>
+                <Field
+                  label="Until"
+                  value={windowEndText}
+                  onChange={setWindowEndText}
+                  placeholder="23:00"
+                  styles={styles}
+                />
+              </View>
+            </View>
+            <Field
+              label="Time zone · IANA, empty = daemon local"
+              value={draft.timeZone}
+              onChange={(timeZone) => patch({ timeZone })}
+              placeholder="Asia/Shanghai"
+              styles={styles}
+            />
+            <Text style={styles.small}>
+              Runs only between these times. Both ends count, and From later than Until crosses
+              midnight.
+            </Text>
+          </>
+        ) : null}
       </View>
 
       <View style={styles.field}>
@@ -1630,7 +1786,11 @@ function JobForm({
             styles={styles}
           />
         )}
-        <Text style={styles.small}>The script supplies the prompt; the agent runs it.</Text>
+        <Text style={styles.small}>
+          {draft.mode === "script"
+            ? "The script supplies the prompt; the agent runs it."
+            : "Each run sends the prompt above to this agent."}
+        </Text>
       </View>
 
       <Pressable
@@ -1673,7 +1833,7 @@ function JobForm({
             keyboardType="numeric"
             styles={styles}
           />
-          {draft.schedule.kind === "cron" ? (
+          {draft.schedule.kind === "cron" && !windowEnabled ? (
             <Field
               label="Time zone · IANA, empty = daemon local"
               value={draft.timeZone}

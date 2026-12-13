@@ -338,12 +338,30 @@ async function launchAgent(
 }
 
 /** Runs the command, reads the contract, and launches when the contract says so. */
-export async function executeJob(job: Job, options: ExecuteOptions): Promise<ExecuteResult> {
+async function executeScriptJob(job: Job, options: ExecuteOptions): Promise<ExecuteResult> {
   const cwd = expandTemplate(job.cwd, process.env);
   const env = jobEnvironment(job);
   if (options.lastLaunchFailed) env.DOORMAN_LAST_LAUNCH_FAILED = "1";
   env.DOORMAN_JOB_ID = job.id;
   env.DOORMAN_JOB_NAME = job.name;
+
+  if (!job.command.trim()) {
+    const error = "No script command is set for this job";
+    return {
+      status: "failed",
+      exitCode: null,
+      timedOut: false,
+      reason: error,
+      title: null,
+      prompt: null,
+      promptTruncated: false,
+      agentId: null,
+      target: job.target,
+      stdoutTail: "",
+      stderrTail: "",
+      error,
+    };
+  }
 
   const outcome = await runProcess(job.command, job.args, {
     cwd,
@@ -441,4 +459,71 @@ export async function executeJob(job: Job, options: ExecuteOptions): Promise<Exe
       error: message,
     };
   }
+}
+
+/**
+ * Starts an agent directly from the job's saved prompt, with no script. This is the same
+ * behaviour as a Paseo schedule: the timer itself is the condition.
+ */
+async function executeAgentJob(job: Job, options: ExecuteOptions): Promise<ExecuteResult> {
+  const cwd = expandTemplate(job.cwd, process.env);
+  const prompt = job.agentPrompt;
+  const title = job.agentTitle.trim() || null;
+  const base = {
+    exitCode: null,
+    timedOut: false,
+    title,
+    prompt,
+    promptTruncated: false,
+    agentId: null,
+    target: job.target,
+    stdoutTail: "",
+    stderrTail: "",
+  };
+  const error = prompt.trim() ? null : "No agent prompt is set for this job";
+  if (error) {
+    return { ...base, status: "failed", reason: error, error };
+  }
+
+  try {
+    const paseo = await options.getPaseo();
+    if (!paseo) {
+      throw new Error(
+        "No Paseo connection yet. Open the Paseo app on this host once, then run again.",
+      );
+    }
+    const agentId = await launchAgent(
+      paseo,
+      job,
+      options.runId,
+      job.target,
+      prompt,
+      title,
+      cwd,
+    );
+    if (job.archivePrevious && options.previousAgentId && options.previousAgentId !== agentId) {
+      await paseo.agents
+        .ref(options.previousAgentId)
+        .archive()
+        .catch((archiveError) =>
+          console.error("[doorman] archiving previous agent", archiveError),
+        );
+    }
+    return {
+      ...base,
+      status: "launched",
+      agentId,
+      reason: "started the agent directly",
+      error: null,
+    };
+  } catch (launchError) {
+    const message = launchError instanceof Error ? launchError.message : String(launchError);
+    return { ...base, status: "launch_failed", reason: message, error: message };
+  }
+}
+
+export function executeJob(job: Job, options: ExecuteOptions): Promise<ExecuteResult> {
+  return job.mode === "agent"
+    ? executeAgentJob(job, options)
+    : executeScriptJob(job, options);
 }

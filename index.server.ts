@@ -4,7 +4,12 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import { browseDirectory } from "./server/browse";
 import { executeJob, terminateRunningChildren, type ExecuteResult } from "./server/run";
 import { StateStore } from "./server/state";
-import { nextCronTime, nextEveryTime } from "./server/cron";
+import {
+  inDailyWindow,
+  minuteOfDay,
+  nextCronTimeInWindow,
+  nextEveryTimeInWindow,
+} from "./server/cron";
 import {
   BrowseRpc,
   ClearBadgeRpc,
@@ -86,14 +91,27 @@ export default function contribute(server: PluginServerContext) {
     return current.status === "ready" ? current.values.jobs : [];
   };
 
-  /** The next time a schedule fires strictly after `from`. */
+  /** The next time a schedule fires strictly after `from`, inside its daily window. */
   const scheduleNext = (job: Job, from: number, previousDue: number | null): number | null => {
     try {
-      if (job.schedule.kind === "every") {
-        return nextEveryTime(job.schedule.everyMs, previousDue ?? from, from);
-      }
       const timeZone = job.timeZone || localTimeZone();
-      return nextCronTime(job.schedule.expression, new Date(from), timeZone)?.getTime() ?? null;
+      if (job.schedule.kind === "every") {
+        return nextEveryTimeInWindow(
+          job.schedule.everyMs,
+          previousDue ?? from,
+          from,
+          timeZone,
+          job.window,
+        );
+      }
+      return (
+        nextCronTimeInWindow(
+          job.schedule.expression,
+          new Date(from),
+          timeZone,
+          job.window,
+        )?.getTime() ?? null
+      );
     } catch (error) {
       console.error(`[doorman] job ${job.id}: invalid schedule`, error);
       // Do not spin: a broken expression waits an hour before it is reported again.
@@ -172,7 +190,7 @@ export default function contribute(server: PluginServerContext) {
     if (runtime.consecutiveFailures === 3) {
       await notify(
         `Doorman: ${job.name} failed 3 times in a row`,
-        result.error ?? result.reason ?? "The script keeps failing",
+        result.error ?? result.reason ?? "The job keeps failing",
         `doorman:consecutive-failures:${job.id}:3`,
         job.id,
       );
@@ -279,6 +297,16 @@ export default function contribute(server: PluginServerContext) {
         continue;
       }
       if (runtime.nextRunAt > now) continue;
+      // A window edited after the cursor was set may leave a due time outside it.
+      if (job.window) {
+        const timeZone = job.timeZone || localTimeZone();
+        if (!inDailyWindow(minuteOfDay(new Date(now), timeZone), job.window)) {
+          runtime.nextRunAt = scheduleNext(job, now, runtime.nextRunAt);
+          await store.persist();
+          console.log(`[doorman] job ${job.id}: skipped this occurrence (outside its window)`);
+          continue;
+        }
+      }
       // Claim before running, even when the previous run is still in flight: a busy job skips
       // this occurrence instead of catching it up the moment the last run ends.
       runtime.nextRunAt = scheduleNext(job, now, runtime.nextRunAt);

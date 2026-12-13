@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { expandTemplate, jobEnvironment, parseGate, truncateUtf8 } from "../server/run";
-import type { Job } from "../shared/contracts";
+import {
+  executeJob,
+  expandTemplate,
+  jobEnvironment,
+  parseGate,
+  truncateUtf8,
+} from "../server/run";
+import { JobSchema, type Job } from "../shared/contracts";
 
 describe("parseGate", () => {
   it("reads a quiet answer", () => {
@@ -56,6 +62,47 @@ describe("parseGate", () => {
     if (decision.kind !== "launch") return;
     expect(decision.promptTruncated).toBe(true);
     expect(Buffer.byteLength(decision.prompt, "utf8")).toBeLessThanOrEqual(8 * 1024);
+  });
+});
+
+describe("job modes", () => {
+  const base = {
+    id: "job_test",
+    name: "Test job",
+    schedule: { kind: "every", everyMs: 30 * 60_000 },
+    target: { kind: "new", provider: "pi" },
+  };
+
+  it("defaults to gate mode with no window", () => {
+    const job = JobSchema.parse(base);
+    expect(job.mode).toBe("script");
+    expect(job.window).toBeNull();
+    expect(job.agentPrompt).toBe("");
+  });
+
+  it("accepts a direct-agent job with a daily window", () => {
+    const job = JobSchema.parse({
+      ...base,
+      mode: "agent",
+      agentPrompt: "Check the queue",
+      window: { startMinute: 6 * 60, endMinute: 23 * 60 },
+    });
+    expect(job.mode).toBe("agent");
+    expect(job.window).toEqual({ startMinute: 360, endMinute: 1_380 });
+  });
+
+  it("fails an agent job with no prompt before asking for a Paseo connection", async () => {
+    const job = JobSchema.parse({ ...base, mode: "agent" });
+    const result = await executeJob(job, {
+      getPaseo: async () => {
+        throw new Error("should not need a connection");
+      },
+      runId: "run_test",
+      lastLaunchFailed: false,
+      previousAgentId: null,
+    });
+    expect(result.status).toBe("failed");
+    expect(result.reason).toMatch(/prompt/i);
   });
 });
 

@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   CronError,
+  inDailyWindow,
   nextCronTime,
+  nextCronTimeInWindow,
   nextEveryTime,
+  nextEveryTimeInWindow,
   parseCron,
   validateCron,
 } from "../server/cron";
@@ -114,5 +117,116 @@ describe("nextEveryTime", () => {
 
   it("rolls forward past missed intervals", () => {
     expect(nextEveryTime(60_000, 1_000, 250_500)).toBe(301_000);
+  });
+});
+
+describe("daily window", () => {
+  const day = { startMinute: 6 * 60, endMinute: 23 * 60 };
+  const night = { startMinute: 23 * 60, endMinute: 6 * 60 };
+
+  it("includes both ends and crosses midnight", () => {
+    expect(inDailyWindow(6 * 60, day)).toBe(true);
+    expect(inDailyWindow(23 * 60, day)).toBe(true);
+    expect(inDailyWindow(23 * 60 + 1, day)).toBe(false);
+    expect(inDailyWindow(23 * 60, night)).toBe(true);
+    expect(inDailyWindow(2 * 60, night)).toBe(true);
+    expect(inDailyWindow(6 * 60, night)).toBe(true);
+    expect(inDailyWindow(12 * 60, night)).toBe(false);
+  });
+
+  it("starts an interval job at the window opening and pauses overnight", () => {
+    const next = nextEveryTimeInWindow(
+      30 * 60_000,
+      new Date("2026-01-01T05:30:00Z").getTime(),
+      new Date("2026-01-01T05:30:00Z").getTime(),
+      "UTC",
+      day,
+    );
+    expect(iso(new Date(next))).toBe("2026-01-01T06:00:00.000Z");
+
+    const last = nextEveryTimeInWindow(
+      30 * 60_000,
+      new Date("2026-01-01T22:30:00Z").getTime(),
+      new Date("2026-01-01T22:30:00Z").getTime(),
+      "UTC",
+      day,
+    );
+    expect(iso(new Date(last))).toBe("2026-01-01T23:00:00.000Z");
+
+    const overnight = nextEveryTimeInWindow(
+      30 * 60_000,
+      new Date("2026-01-01T23:00:00Z").getTime(),
+      new Date("2026-01-01T23:00:00Z").getTime(),
+      "UTC",
+      day,
+    );
+    expect(iso(new Date(overnight))).toBe("2026-01-02T06:00:00.000Z");
+  });
+
+  it("restarts a cross-midnight interval at the opening", () => {
+    const evening = nextEveryTimeInWindow(
+      30 * 60_000,
+      new Date("2026-01-01T22:00:00Z").getTime(),
+      new Date("2026-01-01T22:00:00Z").getTime(),
+      "UTC",
+      night,
+    );
+    expect(iso(new Date(evening))).toBe("2026-01-01T23:00:00.000Z");
+
+    const after = nextEveryTimeInWindow(
+      30 * 60_000,
+      new Date("2026-01-01T06:30:00Z").getTime(),
+      new Date("2026-01-01T06:30:00Z").getTime(),
+      "UTC",
+      night,
+    );
+    expect(iso(new Date(after))).toBe("2026-01-01T23:00:00.000Z");
+  });
+
+  it("keeps only cron matches inside the window", () => {
+    const inside = nextCronTimeInWindow(
+      "*/30 * * * *",
+      new Date("2026-01-01T22:50:00Z"),
+      "UTC",
+      day,
+    );
+    expect(iso(inside)).toBe("2026-01-01T23:00:00.000Z");
+
+    const nextDay = nextCronTimeInWindow(
+      "*/30 * * * *",
+      new Date("2026-01-01T23:00:00Z"),
+      "UTC",
+      day,
+    );
+    expect(iso(nextDay)).toBe("2026-01-02T06:00:00.000Z");
+
+    const evening = nextCronTimeInWindow(
+      "0 5,18 * * *",
+      new Date("2026-01-01T04:00:00Z"),
+      "UTC",
+      day,
+    );
+    expect(iso(evening)).toBe("2026-01-01T18:00:00.000Z");
+  });
+
+  it("returns null when the window can never contain a cron match", () => {
+    const never = nextCronTimeInWindow(
+      "0 5 * * *",
+      new Date("2026-01-01T00:00:00Z"),
+      "UTC",
+      day,
+    );
+    expect(never).toBeNull();
+  });
+
+  it("reads the window in the job's IANA zone", () => {
+    // 21:50Z is 05:50 the next day in Asia/Shanghai; the window opens at 06:00 local.
+    const next = nextCronTimeInWindow(
+      "*/30 * * * *",
+      new Date("2026-01-01T21:50:00Z"),
+      "Asia/Shanghai",
+      day,
+    );
+    expect(iso(next)).toBe("2026-01-01T22:00:00.000Z");
   });
 });

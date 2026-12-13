@@ -1,11 +1,13 @@
 # Doorman
 
-Run a script on a schedule. Start an agent only when the script says go.
+Run a script on a schedule. Start an agent only when the script says go — or skip the script and
+start the agent directly, like a Paseo schedule.
 
 Most scheduled jobs wake an AI agent every interval even when there is nothing to do. Doorman
 splits the cheap question from the expensive work: a script answers "is there work?" with a small
 JSON object, and only a `launch: true` answer starts an agent. A quiet run costs one short-lived
-process.
+process. Jobs in **agent** mode ignore the script entirely and send a fixed prompt, so Doorman can
+also replace Paseo's built-in schedules.
 
 ## How it works
 
@@ -55,13 +57,23 @@ execute on the client device that happens to be viewing the screen.
   the sidebar means a job is failing; opening the screen clears it.
 - **Job detail** — status, recent 20 runs (one thin bar per run), run output, script, project,
   agent, and timeout. **Run now** runs the gate immediately.
-- **New job** — name, project, script (with a file browser on the daemon host), schedule, and
-  agent. Choosing a `.py`, `.sh`, `.js`, or `.rb` file sets its interpreter automatically.
-  Advanced holds the environment, timeout, time zone, and custom provider/model.
+- **New job** — name, what each run does, project, script (with a file browser on the daemon host),
+  schedule, and agent. Choosing a `.py`, `.sh`, `.js`, or `.rb` file sets its interpreter
+  automatically. Advanced holds the environment, timeout, time zone, and custom provider/model.
 - **Agent** — pick a saved Paseo agent profile to reuse its provider, model, mode, thinking
   option, options, and system prompt; or choose **Custom provider** and type one.
 
-## Script contract
+## Run modes
+
+Each job does one of two things on every due occurrence:
+
+- **Run a script (gate)** — the default. The script decides whether an agent starts.
+- **Start an agent** — the job holds a prompt and sends it straight to the agent, with no process
+  in between. This is the same shape as a Paseo schedule: host, project, agent, prompt.
+
+Both modes share schedules, daily windows, targets, and history.
+
+## Script contract (script mode)
 
 A job is one command plus arguments, run **without a shell**. The command's only interface to
 Doorman is its exit code and a JSON object on stdout:
@@ -119,6 +131,11 @@ press **Run now**. Empty or missing trigger file → `quiet`. Non-empty → a ne
   `next` is found by scanning minute by minute, as Paseo's schedules do.
 - **Fixed interval** — `every` a number of milliseconds. Missed intervals roll forward rather
   than piling up.
+- **Daily window** — an optional local time range (`"window": {"startMinute": 360,
+  "endMinute": 1380}` for 06:00–23:00). Both ends are inclusive; a start later than the end
+  crosses midnight. Interval jobs restart their cadence at the window opening each day, and cron
+  matches outside the window are skipped. The window uses the same IANA time zone as the cron
+  expression. Leave it `null` to run all day.
 
 ### Placeholders and moving jobs
 
@@ -130,8 +147,9 @@ how one exported job document can follow a repository path that differs per mach
 
 - `{ "kind": "new", "profileId": "<id>" }` — create an agent from a saved Paseo profile. Doorman
   copies the profile's provider, model, mode, thinking option, options, and system prompt, then
-  sets the script's prompt. The profile must exist on the daemon host. `profileName` is kept for
-  display, and `cwd` defaults to the job's working directory.
+  sets the prompt (from the script, or from `agentPrompt` in agent mode). The profile must exist
+  on the daemon host. `profileName` is kept for display, and `cwd` defaults to the job's working
+  directory.
 - `{ "kind": "new", "provider": "pi" }` — create an agent without a profile. `provider` may be
   `provider/model`; with a bare provider, Doorman asks the daemon for that provider's model list
   and uses the first entry, unless the job sets `model`.

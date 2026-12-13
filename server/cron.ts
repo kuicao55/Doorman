@@ -7,6 +7,8 @@
  * through `Intl.DateTimeFormat`, so DST transitions work without offset arithmetic.
  */
 
+import type { DailyWindow } from "../shared/contracts";
+
 export class CronError extends Error {}
 
 interface FieldRange {
@@ -245,4 +247,74 @@ export function nextEveryTime(everyMs: number, previousDue: number, now: number)
   const missed = Math.floor((now - next) / interval) + 1;
   next += missed * interval;
   return next;
+}
+
+/* --------------------------------------------------------------------------------------------
+ * Daily run window
+ * ------------------------------------------------------------------------------------------ */
+
+/** Local wall-clock minute of the day, 0 = 00:00. */
+export function minuteOfDay(date: Date, timeZone: string): number {
+  const parts = localParts(date, timeZone);
+  return parts.hour * 60 + parts.minute;
+}
+
+/** Whether `minute` is inside the window. Both ends are inclusive; start > end crosses midnight. */
+export function inDailyWindow(minute: number, window: DailyWindow): boolean {
+  return window.startMinute <= window.endMinute
+    ? minute >= window.startMinute && minute <= window.endMinute
+    : minute >= window.startMinute || minute <= window.endMinute;
+}
+
+/**
+ * The first moment at or after `time` whose local wall clock equals the window's start.
+ *
+ * Scanning minute by minute is intentional: it follows Intl's local clock through DST instead
+ * of computing an offset. A start that does not exist because of a spring-forward gap lands on
+ * the next day's start; that is better than running at a guessed hour.
+ */
+export function nextWindowStart(time: number, window: DailyWindow, timeZone: string): number {
+  let cursor = ceilToMinute(new Date(time));
+  for (let step = 0; step <= 2 * 24 * 60; step += 1) {
+    const parts = localParts(new Date(cursor), timeZone);
+    if (parts.hour * 60 + parts.minute === window.startMinute) return cursor;
+    cursor += 60_000;
+  }
+  return cursor;
+}
+
+/** Cron inside a daily window. A window that can never contain a match yields null. */
+export function nextCronTimeInWindow(
+  expression: string,
+  from: Date,
+  timeZone: string,
+  window: DailyWindow | null,
+): Date | null {
+  if (!window) return nextCronTime(expression, from, timeZone);
+  let cursor = from;
+  for (let guard = 0; guard < 16; guard += 1) {
+    const match = nextCronTime(expression, cursor, timeZone);
+    if (!match) return null;
+    if (inDailyWindow(minuteOfDay(match, timeZone), window)) return match;
+    // The match is outside the window; restart the search at the next window opening.
+    const start = nextWindowStart(match.getTime() + 60_000, window, timeZone);
+    const searchFrom = start - 60_000;
+    if (searchFrom <= cursor.getTime()) return null;
+    cursor = new Date(searchFrom);
+  }
+  return null;
+}
+
+/** A fixed interval inside a daily window; each day restarts the cadence at the window start. */
+export function nextEveryTimeInWindow(
+  everyMs: number,
+  previousDue: number,
+  now: number,
+  timeZone: string,
+  window: DailyWindow | null,
+): number {
+  const next = nextEveryTime(everyMs, previousDue, now);
+  if (!window) return next;
+  if (inDailyWindow(minuteOfDay(new Date(next), timeZone), window)) return next;
+  return nextWindowStart(next, window, timeZone);
 }

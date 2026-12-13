@@ -38,6 +38,19 @@ export const JobScheduleSchema = z.discriminatedUnion("kind", [
 ]);
 export type JobSchedule = z.infer<typeof JobScheduleSchema>;
 
+/** A daily run window in the job's time zone. Minutes are local wall-clock minutes. */
+export const DailyWindowSchema = z.object({
+  /** Inclusive start, 0 = 00:00. */
+  startMinute: z.number().int().min(0).max(1_439),
+  /** Inclusive end, 1_439 = 23:59. Start > end means the window crosses midnight. */
+  endMinute: z.number().int().min(0).max(1_439),
+});
+export type DailyWindow = z.infer<typeof DailyWindowSchema>;
+
+/** What a scheduled run does: run the gate script, or send a fixed prompt straight to an agent. */
+export const JobModeSchema = z.enum(["script", "agent"]);
+export type JobMode = z.infer<typeof JobModeSchema>;
+
 /**
  * One scheduled job. Kept in plugin settings (host scope), not in plugin-data: every client of
  * this daemon shares it, and removing the plugin installation removes it too.
@@ -46,17 +59,25 @@ export const JobSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   enabled: z.boolean().default(true),
+  /** `script` runs the gate; `agent` starts the agent directly with `agentPrompt`. */
+  mode: JobModeSchema.default("script"),
   schedule: JobScheduleSchema,
-  /** Executable. Not run through a shell unless the job says so. */
-  command: z.string().min(1),
+  /** Local time-of-day window for `schedule`; null means every hour. */
+  window: DailyWindowSchema.nullable().default(null),
+  /** Executable for `script` mode. Not run through a shell. */
+  command: z.string().default(""),
   args: z.array(z.string()).default([]),
+  /** Prompt for `agent` mode. The script contract is not involved. */
+  agentPrompt: z.string().default(""),
+  /** Optional title for the agent `agent` mode starts. */
+  agentTitle: z.string().default(""),
   /** Working directory. Empty means the daemon's working directory. Supports `${VAR}`. */
   cwd: z.string().default(""),
-  /** Extra environment variables. Values support `${VAR}`, expanded from the daemon process. */
+  /** Extra environment variables for the script. Values support `${VAR}`. */
   env: z.record(z.string(), z.string()).default({}),
   timeoutMs: z.number().int().min(1_000).max(3_600_000).default(300_000),
   target: JobTargetSchema,
-  /** IANA zone used to read a cron expression. Empty means the daemon's zone. */
+  /** IANA zone used to read the cron expression and the daily window. Empty = daemon zone. */
   timeZone: z.string().default(""),
   /** Archive the previous agent this job created before launching a new one. */
   archivePrevious: z.boolean().default(false),
