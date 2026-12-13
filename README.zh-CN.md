@@ -66,7 +66,8 @@ paseo plugin update doorman
 - **Agent 选择器** — 搜索 Paseo 里保存的 profile，或任意已启用 provider 的模型，按
   provider 分组（Claude、Codex、Pi、Cursor……）。选模型会保存 `provider` + `model`；选
   profile 会复制完整的 profile 配置。列表里没有的，可以在 Advanced 里直接填
-  `provider/model`。
+  `provider/model`。目标有三种：每轮新建、**managed agent**（按天/周/月复用，过期或上下文
+  将满才换新）、固定一个已有 agent。
 
 ## 运行模式
 
@@ -134,7 +135,8 @@ python3 examples/gate.py /tmp/doorman-demo-trigger     # launch
 
 - `{ "kind": "new", "profileId": "<id>" }` — 用 Paseo 里保存的 agent profile 起新 agent。Doorman 复制 profile 的 provider、model、mode、thinking、options 和 system prompt，再填入 prompt（闸门模式用脚本给的，agent 模式用 `agentPrompt`）。profile 必须存在于这台 daemon；`profileName` 只用于显示，`cwd` 默认用 job 的工作目录。
 - `{ "kind": "new", "provider": "pi" }` — 不用 profile，直接起新 agent。`provider` 可以写成 `provider/model`；只写 provider 时，Doorman 会向 daemon 要该 provider 的模型列表并取第一个，除非 job 指定了 `model`。agent 会带上 label `doorman/job=<job id>` 和 metadata `{ jobId, runId }`。
-- `archiveOnFinish`（默认 `true`）— 和 Paseo 内置 schedule 一样：每轮运行有自己的 agent，第一轮结束（`turn_completed`、`turn_failed` 或 `turn_canceled`）后这个 agent 会被归档。所以反复运行不会越积越多。设为 `false` 可以保留每一轮的对话。
+- `{ "kind": "managed", "provider": "pi", "maxAgeMs": 604800000, "rotateAtContextPercent": 90 }` — **managed agent**。每次启动前，Doorman 用 label `doorman/managed=1` 找到这个 job 最近创建的 agent，满足以下条件就复用它：未超过 `maxAgeMs`（`null` = 不限时间）、上一轮使用的上下文低于 `rotateAtContextPercent`（`null` = 不按上下文换）、provider/model 和工作目录仍与 job 一致。否则归档旧 agent，再建新的。新 agent 的标题是 `<Agent title 或 job 名称> · <周期>`，周期按寿命取日（`2026-12-13`）、ISO 周（`2026-W50`）、月（`2026-12`）或年；不限时间时用 `persistent`。它们还会带 label `doorman/job` 和 `doorman/period`。`archiveOnFinish` 对 managed agent 不生效——它必须活着才能被复用。
+- `archiveOnFinish`（默认 `true`，仅 `new` 目标）— 和 Paseo 内置 schedule 一样：每轮运行有自己的 agent，第一轮结束（`turn_completed`、`turn_failed` 或 `turn_canceled`）后这个 agent 会被归档。所以反复运行不会越积越多。设为 `false` 可以保留每一轮的对话。
 - `archivePrevious`（旧字段，默认 `false`）— 下一轮起新 agent 时归档上一轮那个。适合关掉 `archiveOnFinish`、但仍只想留最新一轮的情况。
 - `{ "kind": "agent", "id": "<agent id>" }` — 给已有 agent 发一条。消息排在它当前轮之后（`activeTurnBehavior: "queue"`），绝不打断。这也是避免产生新对话的另一种方式：每轮都落在同一个 agent 里。
 
@@ -152,6 +154,7 @@ python3 examples/gate.py /tmp/doorman-demo-trigger     # launch
 - job 和脚本路径都属于 daemon 主机：文件浏览器列的是那台机器的文件系统，agent profile 也读那台机器的 daemon 配置。
 - 插件 server 只在 handler/hook 上下文里拿到 Paseo SDK 连接，定时运行用最近一次。daemon 在跑但完全没有 Paseo 客户端连着、也没有 agent 活动时，起 agent 可能报 `No Paseo connection yet`；打开一次 app 即可。quiet 和 failed 运行不需要连接。
 - job settings 是 host scope：每台 daemon 各一份。跨机器用 Export/Import。
+- managed agent 换新时归档的是对话，不是 Paseo 为它创建的 workspace。归档对话默认不显示，但历史仍可查询。
 
 ## 开发
 

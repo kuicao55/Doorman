@@ -3,10 +3,19 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { JobTargetSchema, type Job, type JobTarget, type RunStatus } from "../shared/contracts";
 import { agentConfigFromProfile, findProfile } from "./agent-config";
+import {
+  managedAgentTitle,
+  managedPeriodLabel,
+  managedRotationReason,
+} from "./managed";
 
 /** Server code must not import `@getpaseo/client`, even for types; derive them from the SDK. */
 type PaseoApi = PluginHandlerContext["paseo"];
 type PaseoAgentConfig = Parameters<PaseoApi["agents"]["create"]>[0]["config"];
+type PaseoAgentSummary = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
+type CreationTarget =
+  | Extract<JobTarget, { kind: "new" }>
+  | Extract<JobTarget, { kind: "managed" }>;
 
 /**
  * Running a job: the command, the contract it answers with, and the agent it may start.
@@ -271,27 +280,22 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   });
 }
 
-/**
- * Creates or messages the agent named by the contract.
- *
- * A new agent starts from a saved Paseo profile when one is selected, so the job reuses the
- * provider, model, mode and options the user configured in Paseo. A bare provider still has to
- * become `provider/model` before `paseo.agents.create` accepts it.
- */
-async function launchAgent(
-  paseo: PaseoApi,
-  job: Job,
-  runId: string,
-  target: JobTarget,
-  prompt: string,
-  title: string | null,
-  cwd: string,
-): Promise<string> {
-  if (target.kind === "agent") {
-    await paseo.agents.ref(target.id).send(prompt, { activeTurnBehavior: "queue" });
-    return target.id;
-  }
+interface ResolvedTarget {
+  config: PaseoAgentConfig;
+  agentCwd: string;
+}
 
+/**
+ * Turns a `new` or `managed` target into the config passed to `paseo.agents.create`.
+ *
+ * A saved Paseo profile supplies the provider, model, mode and options the user configured in
+ * Paseo. A bare provider still has to become `provider/model` before the daemon accepts it.
+ */
+async function resolveTarget(
+  paseo: PaseoApi,
+  target: CreationTarget,
+  cwd: string,
+): Promise<ResolvedTarget> {
   const agentCwd = expandTemplate(target.cwd ?? "", process.env) || cwd || process.cwd();
   let config: PaseoAgentConfig;
 
@@ -335,18 +339,147 @@ async function launchAgent(
     }
   }
 
+  return { config, agentCwd };
+}
+
+interface CreateManagedOptions {
+  labels: Record<string, string>;
+  metadata: Record<string, string>;
+  autoArchive: boolean;
+}
+
+async function createAgent(
+  paseo: PaseoApi,
+  job: Job,
+  runId: string,
+  resolved: ResolvedTarget,
+  prompt: string,
+  title: string,
+  options: CreateManagedOptions,
+): Promise<string> {
   const handle = await paseo.agents.create({
-    config,
-    cwd: agentCwd,
+    config: resolved.config,
+    cwd: resolved.agentCwd,
     prompt,
-    title: title ?? job.name,
-    labels: { "doorman/job": job.id },
-    metadata: { jobId: job.id, runId },
+    title,
+    labels: { "doorman/job": job.id, ...options.labels },
+    metadata: { jobId: job.id, runId, ...options.metadata },
     // Paseo schedules archive their run when it finishes; do the same so repeated runs do not
-    // leave a conversation and workspace behind.
-    autoArchive: job.archiveOnFinish,
+    // leave a conversation behind. Managed agents must survive their first turn to be reused.
+    autoArchive: options.autoArchive,
   });
   return handle.id;
+}
+
+/** Archives stale managed agents, leaving any that are still mid-turn for their next rotation. */
+async function archiveManagedAgents(
+  paseo: PaseoApi,
+  agents: PaseoAgentSummary[],
+): Promise<void> {
+  for (const agent of agents) {
+    if (agent.status === "running") continue;
+    await paseo.agents
+      .ref(agent.id)
+      .archive()
+      .catch((error) => console.error("[doorman] archiving managed agent", error));
+  }
+}
+
+/**
+ * One agent per period. The newest matching agent is reused while it is young enough, below the
+ * context threshold, and still on the job's provider and working directory. Otherwise the
+ * matching agents are archived and a fresh one is created with a period label in its title.
+ */
+async function launchManagedAgent(
+  paseo: PaseoApi,
+  job: Job,
+  runId: string,
+  target: Extract<JobTarget, { kind: "managed" }>,
+  prompt: string,
+  title: string | null,
+  cwd: string,
+): Promise<string> {
+  const resolved = await resolveTarget(paseo, target, cwd);
+  const period = managedPeriodLabel(target.maxAgeMs);
+  const managedLabels = { "doorman/job": job.id, "doorman/managed": "1" };
+
+  let candidates: PaseoAgentSummary[];
+  try {
+    const listed = await paseo.agents.list({
+      filter: { labels: managedLabels, includeArchived: false },
+      sort: [{ key: "created_at", direction: "desc" }],
+      page: { limit: 20 },
+    });
+    candidates = listed.entries
+      .map((entry) => entry.agent)
+      .filter((agent) => !agent.archivedAt);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Could not look up this job's managed agent: ${message}`);
+  }
+
+  const newest = candidates[0] ?? null;
+  const reason = newest
+    ? managedRotationReason(newest, {
+        provider: resolved.config.provider,
+        cwd: resolved.agentCwd,
+        period,
+        maxAgeMs: target.maxAgeMs,
+        rotateAtContextPercent: target.rotateAtContextPercent,
+        now: Date.now(),
+      })
+    : null;
+
+  if (newest && (reason === null || newest.status === "running")) {
+    if (reason !== null) {
+      console.log(
+        `[doorman] job ${job.id}: deferring managed rotation while ${newest.id} is running: ${reason}`,
+      );
+    }
+    await archiveManagedAgents(paseo, candidates.slice(1));
+    await paseo.agents.ref(newest.id).send(prompt, { activeTurnBehavior: "queue" });
+    return newest.id;
+  }
+
+  if (newest) {
+    console.log(`[doorman] job ${job.id}: rotating managed agent ${newest.id}: ${reason}`);
+  }
+  await archiveManagedAgents(paseo, candidates);
+
+  const baseTitle = title ?? (job.agentTitle.trim() || job.name);
+  return createAgent(paseo, job, runId, resolved, prompt, managedAgentTitle(baseTitle, period), {
+    labels: { "doorman/managed": "1", "doorman/period": period },
+    metadata: { managed: "true", period },
+    autoArchive: false,
+  });
+}
+
+/**
+ * Creates or messages the agent named by the contract.
+ */
+async function launchAgent(
+  paseo: PaseoApi,
+  job: Job,
+  runId: string,
+  target: JobTarget,
+  prompt: string,
+  title: string | null,
+  cwd: string,
+): Promise<string> {
+  if (target.kind === "agent") {
+    await paseo.agents.ref(target.id).send(prompt, { activeTurnBehavior: "queue" });
+    return target.id;
+  }
+  if (target.kind === "managed") {
+    return launchManagedAgent(paseo, job, runId, target, prompt, title, cwd);
+  }
+
+  const resolved = await resolveTarget(paseo, target, cwd);
+  return createAgent(paseo, job, runId, resolved, prompt, title ?? job.name, {
+    labels: {},
+    metadata: {},
+    autoArchive: job.archiveOnFinish,
+  });
 }
 
 /** Runs the command, reads the contract, and launches when the contract says so. */

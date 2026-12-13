@@ -190,6 +190,138 @@ describe("script job prompts", () => {
   });
 });
 
+describe("managed agent target", () => {
+  const DAY = 86_400_000;
+  const managedJob = (target: Record<string, unknown> = {}) =>
+    JobSchema.parse({
+      id: "job_managed",
+      name: "Daily report",
+      mode: "agent",
+      schedule: { kind: "every", everyMs: 60_000 },
+      agentPrompt: "Reply OK",
+      target: {
+        kind: "managed",
+        provider: "pi/test-model",
+        maxAgeMs: DAY,
+        rotateAtContextPercent: 90,
+        ...target,
+      },
+    });
+
+  const existing = (overrides: Record<string, unknown> = {}) => ({
+    id: "agent_old",
+    createdAt: new Date(Date.now() - 60_000).toISOString(),
+    provider: "pi/test-model",
+    cwd: process.cwd(),
+    archivedAt: null,
+    lastUsage: { contextWindowMaxTokens: 1_000, contextWindowUsedTokens: 100 },
+    ...overrides,
+  });
+
+  const fake = (agents: unknown[]) => {
+    const created: Array<Record<string, unknown>> = [];
+    const archived: string[] = [];
+    const sent: Array<{ id: string; text: string }> = [];
+    const paseo = {
+      agents: {
+        list: async () => ({ entries: agents.map((agent) => ({ agent })) }),
+        create: async (options: Record<string, unknown>) => {
+          created.push(options);
+          return { id: "agent_new" };
+        },
+        ref: (id: string) => ({
+          send: async (text: string) => {
+            sent.push({ id, text });
+          },
+          archive: async () => {
+            archived.push(id);
+            return { archivedAt: new Date().toISOString() };
+          },
+        }),
+      },
+    };
+    return { paseo, created, archived, sent };
+  };
+
+  const run = async (job: Job, agents: unknown[]) => {
+    const harness = fake(agents);
+    const result = await executeJob(job, {
+      getPaseo: async () => harness.paseo as never,
+      runId: "run_test",
+      lastLaunchFailed: false,
+      previousAgentId: null,
+    });
+    return { result, ...harness };
+  };
+
+  it("reuses a fresh agent instead of creating another", async () => {
+    const { result, created, sent } = await run(managedJob(), [existing()]);
+    expect(result.status).toBe("launched");
+    expect(result.agentId).toBe("agent_old");
+    expect(created).toHaveLength(0);
+    expect(sent).toEqual([{ id: "agent_old", text: "Reply OK" }]);
+  });
+
+  it("creates a period-named agent that survives its first turn", async () => {
+    const { result, created } = await run(managedJob(), []);
+    expect(result.status).toBe("launched");
+    expect(created).toHaveLength(1);
+    expect(created[0]?.title).toMatch(/^Daily report · \d{4}-\d{2}-\d{2}$/u);
+    expect(created[0]?.autoArchive).toBe(false);
+    expect(created[0]?.labels).toMatchObject({ "doorman/managed": "1" });
+    expect(created[0]?.metadata).toMatchObject({ managed: "true" });
+  });
+
+  it("archives an expired agent and starts the next period", async () => {
+    const { result, created, archived } = await run(managedJob(), [
+      existing({ createdAt: new Date(Date.now() - 2 * DAY).toISOString() }),
+    ]);
+    expect(result.status).toBe("launched");
+    expect(archived).toEqual(["agent_old"]);
+    expect(created).toHaveLength(1);
+  });
+
+  it("defers rotation rather than archiving a running agent", async () => {
+    const { result, created, archived, sent } = await run(managedJob(), [
+      existing({
+        status: "running",
+        createdAt: new Date(Date.now() - 2 * DAY).toISOString(),
+      }),
+    ]);
+    expect(result.status).toBe("launched");
+    expect(archived).toEqual([]);
+    expect(created).toHaveLength(0);
+    expect(sent).toEqual([{ id: "agent_old", text: "Reply OK" }]);
+  });
+
+  it("rotates when the context window is nearly full", async () => {
+    const { result, created, archived } = await run(managedJob(), [
+      existing({ lastUsage: { contextWindowMaxTokens: 1_000, contextWindowUsedTokens: 950 } }),
+    ]);
+    expect(result.status).toBe("launched");
+    expect(archived).toEqual(["agent_old"]);
+    expect(created).toHaveLength(1);
+  });
+
+  it("starts a new period even when the old agent is still young", async () => {
+    const { result, created, archived } = await run(managedJob(), [
+      existing({ labels: { "doorman/period": "1999-01-01" } }),
+    ]);
+    expect(result.status).toBe("launched");
+    expect(archived).toEqual(["agent_old"]);
+    expect(created).toHaveLength(1);
+  });
+
+  it("starts fresh when the job's provider changed", async () => {
+    const { result, created, archived } = await run(managedJob(), [
+      existing({ provider: "claude/other" }),
+    ]);
+    expect(result.status).toBe("launched");
+    expect(archived).toEqual(["agent_old"]);
+    expect(created).toHaveLength(1);
+  });
+});
+
 describe("template expansion", () => {
   it("expands ${VAR} and empties unknown names", () => {
     expect(expandTemplate("${REPO}/src ${MISSING}", { REPO: "/work/repo" })).toBe("/work/repo/src ");

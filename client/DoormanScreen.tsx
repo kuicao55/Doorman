@@ -202,6 +202,23 @@ function clockText(minuteOfDay: number): string {
   return `${pad(hour)}:${pad(minute)}`;
 }
 
+const MANAGED_DAY_MS = 86_400_000;
+
+type ModelTarget = Extract<JobTarget, { kind: "new" | "managed" }>;
+type ManagedTarget = Extract<JobTarget, { kind: "managed" }>;
+
+function isModelTarget(target: JobTarget): target is ModelTarget {
+  return target.kind === "new" || target.kind === "managed";
+}
+
+function managedLifetimeText(target: ManagedTarget): string {
+  if (target.maxAgeMs === null) return "no time limit";
+  if (target.maxAgeMs <= 2 * MANAGED_DAY_MS) return "1 day";
+  if (target.maxAgeMs <= 9 * MANAGED_DAY_MS) return "1 week";
+  if (target.maxAgeMs <= 45 * MANAGED_DAY_MS) return "1 month";
+  return `${Math.round(target.maxAgeMs / MANAGED_DAY_MS)} days`;
+}
+
 function parseClock(text: string): number | null {
   const match = /^(\d{1,2}):(\d{2})$/u.exec(text.trim());
   if (!match) return null;
@@ -226,11 +243,15 @@ function scheduleText(job: Job): string {
 
 function targetText(job: Job): string {
   if (job.target.kind === "agent") return `agent ${job.target.id}`;
+  const managed =
+    job.target.kind === "managed" ? `managed ${managedLifetimeText(job.target)} · ` : "";
   if (job.target.profileId) {
-    return `profile ${job.target.profileName ?? job.target.profileId}`;
+    return `${managed}profile ${job.target.profileName ?? job.target.profileId}`;
   }
   const model = job.target.model ? `/${job.target.model}` : "";
-  return job.target.provider ? `${job.target.provider}${model}` : "no agent selected";
+  return job.target.provider
+    ? `${managed}${job.target.provider}${model}`
+    : "no agent selected";
 }
 
 function firstLine(value: string | null): string | null {
@@ -1339,11 +1360,12 @@ function JobForm({
     setView("form");
   };
 
-  const selectedProfileId = draft.target.kind === "new" ? draft.target.profileId : undefined;
+  const selectedProfileId = isModelTarget(draft.target) ? draft.target.profileId : undefined;
   const currentProfile = selectedProfileId
     ? profiles.find((profile) => profile.id === selectedProfileId) ?? null
     : null;
-  const currentTarget = draft.target.kind === "new" ? draft.target : null;
+  const currentTarget = isModelTarget(draft.target) ? draft.target : null;
+  const managedDraft = draft.target.kind === "managed" ? draft.target : null;
   const currentProvider = currentTarget?.provider
     ? providers.find((provider) => provider.id === currentTarget.provider) ?? null
     : null;
@@ -1374,9 +1396,9 @@ function JobForm({
   };
 
   const chooseProfile = (profile: ProfileSummary | null) => {
-    if (draft.target.kind !== "new") return;
+    if (!isModelTarget(draft.target)) return;
     setDraft((current) => {
-      if (current.target.kind !== "new") return current;
+      if (!isModelTarget(current.target)) return current;
       return {
         ...current,
         target: profile
@@ -1394,9 +1416,9 @@ function JobForm({
   };
 
   const chooseModel = (provider: ProviderSummary, model: ProviderModelSummary) => {
-    if (draft.target.kind !== "new") return;
+    if (!isModelTarget(draft.target)) return;
     setDraft((current) => {
-      if (current.target.kind !== "new") return current;
+      if (!isModelTarget(current.target)) return current;
       return {
         ...current,
         target: {
@@ -1412,12 +1434,23 @@ function JobForm({
   };
 
   const patchTarget = (
-    value: Partial<Extract<JobTarget, { kind: "new" }>>,
+    value: Partial<
+      Pick<Extract<JobTarget, { kind: "new" }>, "profileId" | "profileName" | "provider" | "model" | "cwd">
+    >,
   ) => {
-    if (draft.target.kind !== "new") return;
     setDraft((current) =>
-      current.target.kind === "new"
-        ? { ...current, target: { ...current.target, ...value, kind: "new" } }
+      isModelTarget(current.target)
+        ? { ...current, target: { ...current.target, ...value } }
+        : current,
+    );
+  };
+
+  const patchManaged = (
+    value: Partial<Pick<ManagedTarget, "maxAgeMs" | "rotateAtContextPercent">>,
+  ) => {
+    setDraft((current) =>
+      current.target.kind === "managed"
+        ? { ...current, target: { ...current.target, ...value } }
         : current,
     );
   };
@@ -2026,13 +2059,28 @@ function JobForm({
             styles={styles}
           />
           <Choice
+            label="Managed agent"
+            active={draft.target.kind === "managed"}
+            onPress={() =>
+              patch({
+                target: {
+                  kind: "managed",
+                  provider: "pi",
+                  maxAgeMs: 7 * MANAGED_DAY_MS,
+                  rotateAtContextPercent: 90,
+                },
+              })
+            }
+            styles={styles}
+          />
+          <Choice
             label="Existing agent"
             active={draft.target.kind === "agent"}
             onPress={() => patch({ target: { kind: "agent", id: "" } })}
             styles={styles}
           />
         </View>
-        {draft.target.kind === "new" ? (
+        {isModelTarget(draft.target) ? (
           <>
             <Pressable accessibilityRole="button" onPress={() => setView("profile")} style={styles.pickerRow}>
               <Icon name="UserRound" size={14} color={theme.colors.foregroundMuted} />
@@ -2065,6 +2113,59 @@ function JobForm({
             styles={styles}
           />
         )}
+        {managedDraft ? (
+          <>
+            <Text style={styles.label}>Reuse for</Text>
+            <View style={styles.wrap}>
+              <Choice
+                label="1 day"
+                active={managedDraft.maxAgeMs === MANAGED_DAY_MS}
+                onPress={() => patchManaged({ maxAgeMs: MANAGED_DAY_MS })}
+                styles={styles}
+              />
+              <Choice
+                label="1 week"
+                active={managedDraft.maxAgeMs === 7 * MANAGED_DAY_MS}
+                onPress={() => patchManaged({ maxAgeMs: 7 * MANAGED_DAY_MS })}
+                styles={styles}
+              />
+              <Choice
+                label="1 month"
+                active={managedDraft.maxAgeMs === 30 * MANAGED_DAY_MS}
+                onPress={() => patchManaged({ maxAgeMs: 30 * MANAGED_DAY_MS })}
+                styles={styles}
+              />
+              <Choice
+                label="No time limit"
+                active={managedDraft.maxAgeMs === null}
+                onPress={() => patchManaged({ maxAgeMs: null })}
+                styles={styles}
+              />
+            </View>
+            <Text style={styles.label}>Rotate near context limit</Text>
+            <View style={styles.wrap}>
+              {[75, 90, 95].map((percent) => (
+                <Choice
+                  key={percent}
+                  label={`${percent}%`}
+                  active={managedDraft.rotateAtContextPercent === percent}
+                  onPress={() => patchManaged({ rotateAtContextPercent: percent })}
+                  styles={styles}
+                />
+              ))}
+              <Choice
+                label="Off"
+                active={managedDraft.rotateAtContextPercent === null}
+                onPress={() => patchManaged({ rotateAtContextPercent: null })}
+                styles={styles}
+              />
+            </View>
+            <Text style={styles.small}>
+              Creates one agent for this period and reuses it. Titles look like
+              “Nightly · 2026-12-13”; an expired agent is archived before the next one starts.
+            </Text>
+          </>
+        ) : null}
         <Text style={styles.small}>
           {draft.mode === "script"
             ? "The script decides; the prompt can come from this job or the script."
@@ -2139,7 +2240,7 @@ function JobForm({
               styles={styles}
             />
           ) : null}
-          {draft.target.kind === "new" && !draft.target.profileId ? (
+          {isModelTarget(draft.target) && !draft.target.profileId ? (
             <Field
               label="Model · optional"
               value={draft.target.model ?? ""}
@@ -2148,7 +2249,7 @@ function JobForm({
               styles={styles}
             />
           ) : null}
-          {draft.target.kind === "new" ? (
+          {isModelTarget(draft.target) ? (
             <Field
               label="Agent working directory · optional"
               value={draft.target.cwd ?? ""}

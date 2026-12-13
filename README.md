@@ -75,7 +75,9 @@ execute on the client device that happens to be viewing the screen.
 - **Agent picker** — search saved Paseo profiles or any enabled provider's models, grouped by
   provider (Claude, Codex, Pi, Cursor, …). Picking a model stores `provider` + `model`; picking a
   profile copies its full configuration. Choosing the same model again is not required: type a
-  `provider/model` under Advanced for anything the picker does not list.
+  `provider/model` under Advanced for anything the picker does not list. The target can be a new
+  agent per run, a **managed agent** reused for a day/week/month until it ages out or fills its
+  context window, or one existing agent.
 - **Check update** — in the header. It asks the Paseo CLI for the latest Git revision; when there
   is a newer one, **Update now** installs it and Paseo reloads the plugin.
 
@@ -172,10 +174,21 @@ how one exported job document can follow a repository path that differs per mach
   `provider/model`; with a bare provider, Doorman asks the daemon for that provider's model list
   and uses the first entry, unless the job sets `model`.
   The agent is created with label `doorman/job=<job id>` and metadata `{ jobId, runId }`.
-- `archiveOnFinish` (default `true`) — Paseo schedules behave this way: each run gets its own agent,
-  which is archived when its first turn ends (`turn_completed`, `turn_failed`, or `turn_canceled`).
-  Repeated runs therefore do not leave a growing list of conversations. Set it to `false` to keep
-  every run active.
+- `{ "kind": "managed", "provider": "pi", "maxAgeMs": 604800000,
+  "rotateAtContextPercent": 90 }` — **managed agent**. On each launch Doorman looks up the newest
+  agent it created for this job (`doorman/managed=1` label) and reuses it while all of these hold:
+  it is younger than `maxAgeMs` (`null` = no time limit), its last turn used less than
+  `rotateAtContextPercent` of the context window (`null` = off), and its provider/model and
+  working directory still match the job. Otherwise the old agent is archived and a fresh one is
+  created. New managed agents are titled `<Agent title or job name> · <period>` where the period
+  is a day (`2026-12-13`), ISO week (`2026-W50`), month (`2026-12`) or year, depending on the
+  lifetime; `null` lifetimes use `persistent`. They also carry labels `doorman/job` and
+  `doorman/period`. `archiveOnFinish` does not apply to managed agents: they must stay alive to be
+  reused.
+- `archiveOnFinish` (default `true`, `new` targets only) — Paseo schedules behave this way: each
+  run gets its own agent, which is archived when its first turn ends (`turn_completed`,
+  `turn_failed`, or `turn_canceled`). Repeated runs therefore do not leave a growing list of
+  conversations. Set it to `false` to keep every run active.
 - `archivePrevious` (legacy, default `false`) — archive the agent this job created last time when
   the next one launches. Useful when `archiveOnFinish` is off but you still want only the latest
   run kept.
@@ -203,6 +216,8 @@ how one exported job document can follow a repository path that differs per mach
   launch can report `No Paseo connection yet`; opening the app once fixes it. Quiet and failed
   runs never need a connection.
 - Job settings are host-scoped: each daemon has its own copy. Use Export/Import to move them.
+- Rotating a managed agent archives the conversation, not the workspace Paseo created for it.
+  Archived conversations are hidden by default but remain searchable history.
 
 ## Development
 

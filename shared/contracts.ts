@@ -4,7 +4,9 @@ import { z } from "zod";
 /**
  * Where a launch goes.
  *
- * `new` creates an agent. `agent` sends a message to an agent that already exists.
+ * `new` creates an agent. `agent` sends a message to an agent that already exists. `managed`
+ * keeps one agent per period: it reuses the newest matching agent while it is young enough and
+ * below the context threshold, and archives it before creating the next one.
  */
 export const JobTargetSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -22,6 +24,27 @@ export const JobTargetSchema = z.discriminatedUnion("kind", [
     model: z.string().optional(),
     /** Overrides the job's cwd for the created agent. Supports `${VAR}` placeholders. */
     cwd: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal("managed"),
+    /** Same fields as `new`; the agent is reused instead of created on every run. */
+    profileId: z.string().optional(),
+    profileName: z.string().optional(),
+    provider: z.string().default(""),
+    model: z.string().optional(),
+    cwd: z.string().optional(),
+    /**
+     * Rotate to a fresh agent once the current one is this old. `null` keeps it until the
+     * context threshold or a target change retires it.
+     */
+    maxAgeMs: z
+      .number()
+      .int()
+      .min(1_000)
+      .nullable()
+      .default(7 * 24 * 60 * 60_000),
+    /** Rotate when the last turn used at least this share of the context window. */
+    rotateAtContextPercent: z.number().int().min(1).max(100).nullable().default(90),
   }),
   z.object({
     kind: z.literal("agent"),
@@ -86,7 +109,8 @@ export const JobSchema = z.object({
   archivePrevious: z.boolean().default(false),
   /**
    * Archive a newly created agent once its first turn ends. Paseo's own schedules default to
-   * this, so repeated runs do not pile up conversations.
+   * this, so repeated runs do not pile up conversations. Ignored for `managed` targets, which
+   * must stay alive to be reused.
    */
   archiveOnFinish: z.boolean().default(true),
 });
