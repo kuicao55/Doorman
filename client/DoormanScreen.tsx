@@ -1097,6 +1097,9 @@ function Detail({
         ) : (
           <SettingLine label="Script" value={[job.command, ...job.args].join(" ")} styles={styles} />
         )}
+        {job.mode === "script" && job.agentPrompt ? (
+          <SettingLine label="Prompt · optional" value={job.agentPrompt} styles={styles} />
+        ) : null}
         <SettingLine label="Runs in" value={job.cwd || "daemon working directory"} styles={styles} />
         <SettingLine label="Window" value={windowText(job.window)} styles={styles} />
         <SettingLine label="Agent" value={targetText(job)} styles={styles} />
@@ -1860,8 +1863,17 @@ function JobForm({
             multiline
             styles={styles}
           />
+          <Field
+            label="Prompt · optional"
+            value={draft.agentPrompt}
+            onChange={(agentPrompt) => patch({ agentPrompt })}
+            placeholder="Used when the script's JSON has no prompt"
+            multiline
+            styles={styles}
+          />
           <Text style={styles.small}>
-            The script must print JSON like {'{"launch": true, "prompt": "do the work"}'} to start an agent.
+            Print {'{"launch": true}'} to start an agent. The prompt comes from this field, from the
+            script's JSON, or both — this field's text is placed first.
           </Text>
         </View>
       ) : (
@@ -2055,7 +2067,7 @@ function JobForm({
         )}
         <Text style={styles.small}>
           {draft.mode === "script"
-            ? "The script supplies the prompt; the agent runs it."
+            ? "The script decides; the prompt can come from this job or the script."
             : "Each run sends the prompt above to this agent."}
         </Text>
         {draft.target.kind === "new" ? (

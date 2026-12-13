@@ -104,17 +104,19 @@ Doorman is its exit code and a JSON object on stdout:
 }
 ```
 
-Only `launch`, `prompt`, and `reason` are needed. `title` and `target` override the job defaults
-for this run.
+Only `launch` is required. The prompt can come from the script, from the job's optional
+**Prompt** field, or from both: Doorman joins the job prompt first, a blank line, then the script
+prompt, and caps the result at 8 KB. `reason` is optional; `title` and `target` override the job
+defaults for this run.
 
-| Script outcome                                   | Run status         | Agent started?                    |
-| ------------------------------------------------ | ------------------ | --------------------------------- |
-| exit code != 0                                   | `failed`           | no                                |
-| exit 0, stdout is not JSON or has no `launch`    | `invalid_contract` | no                                |
-| `launch: false`                                  | `quiet`            | no                                |
-| `launch: true` with an empty/missing `prompt`    | `invalid_contract` | no                                |
-| `launch: true`                                   | `launched`         | yes, or queued to an existing agent |
-| `launch: true`, agent creation/send fails        | `launch_failed`    | no                                |
+| Script outcome                                           | Run status         | Agent started?                    |
+| -------------------------------------------------------- | ------------------ | --------------------------------- |
+| exit code != 0                                           | `failed`           | no                                |
+| exit 0, stdout is not JSON or has no `launch`            | `invalid_contract` | no                                |
+| `launch: false`                                          | `quiet`            | no                                |
+| `launch: true` with no prompt here or in the job         | `invalid_contract` | no                                |
+| `launch: true`                                           | `launched`         | yes, or queued to an existing agent |
+| `launch: true`, agent creation/send fails                | `launch_failed`    | no                                |
 
 The default is always "do not start an agent". Raw stdout is never used as a prompt.
 

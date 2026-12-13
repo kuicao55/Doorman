@@ -12,7 +12,8 @@ type PaseoAgentConfig = Parameters<PaseoApi["agents"]["create"]>[0]["config"];
  * Running a job: the command, the contract it answers with, and the agent it may start.
  *
  * The script contract is the only interface. A run never starts an agent on its own; it starts
- * one only when the script exits 0 with `"launch": true` and a non-empty `prompt`.
+ * one only when the script exits 0 with `"launch": true` and a prompt from the script, the job's
+ * optional prompt, or both.
  */
 
 export const MAX_STDOUT_BYTES = 1024 * 1024;
@@ -68,7 +69,6 @@ export type GateDecision =
       reason: string;
       title: string | null;
       target: JobTarget | null;
-      promptTruncated: boolean;
     };
 
 function cleanReason(value: unknown): string {
@@ -78,8 +78,9 @@ function cleanReason(value: unknown): string {
 /**
  * Reads the script's answer from stdout.
  *
- * Anything other than a JSON object with a boolean `launch` is `invalid_contract`. A `launch`
- * without a prompt is invalid too: the plugin never invents a prompt from stdout.
+ * Anything other than a JSON object with a boolean `launch` is `invalid_contract`. The prompt may
+ * be absent here: `script` jobs can carry a base prompt in their settings, and the two are
+ * combined before launch. `parseGate` is deliberately unaware of that fallback.
  */
 export function parseGate(stdout: string): GateDecision {
   const text = stdout.trim();
@@ -105,9 +106,6 @@ export function parseGate(stdout: string): GateDecision {
     return { kind: "quiet", reason: reason || "the script chose not to launch" };
   }
   const prompt = typeof gate.prompt === "string" ? gate.prompt : "";
-  if (!prompt.trim()) {
-    return { kind: "invalid", error: 'launch is true but "prompt" is empty' };
-  }
   const title = typeof gate.title === "string" && gate.title.trim() ? gate.title.trim() : null;
 
   let target: JobTarget | null = null;
@@ -122,15 +120,26 @@ export function parseGate(stdout: string): GateDecision {
     target = validated.data;
   }
 
-  const truncated = truncateUtf8(prompt, MAX_PROMPT_BYTES);
   return {
     kind: "launch",
-    prompt: truncated,
+    prompt,
     reason,
     title,
     target,
-    promptTruncated: truncated.length !== prompt.length,
   };
+}
+
+/**
+ * The prompt sent to the agent: the job's optional base prompt first, then the script's prompt.
+ * Empty on both sides is the caller's error to report. The result is capped at 8 KB.
+ */
+export function composePrompt(
+  basePrompt: string,
+  scriptPrompt: string,
+): { prompt: string; promptTruncated: boolean } {
+  const combined = [basePrompt.trim(), scriptPrompt.trim()].filter(Boolean).join("\n\n");
+  const prompt = truncateUtf8(combined, MAX_PROMPT_BYTES);
+  return { prompt, promptTruncated: prompt.length !== combined.length };
 }
 
 export interface ProcessOutcome {
@@ -415,11 +424,23 @@ async function executeScriptJob(job: Job, options: ExecuteOptions): Promise<Exec
     return { ...base, status: "quiet", reason: gate.reason, error: null };
   }
 
+  const composed = composePrompt(job.agentPrompt, gate.prompt);
+  if (!composed.prompt) {
+    const error =
+      'launch is true but no prompt was produced: add "prompt" to the JSON or fill in the job\'s optional prompt';
+    return {
+      ...base,
+      status: "invalid_contract",
+      reason: error,
+      error,
+    };
+  }
+
   const target = gate.target ?? job.target;
   const launchedBase = {
     ...base,
-    prompt: gate.prompt,
-    promptTruncated: gate.promptTruncated,
+    prompt: composed.prompt,
+    promptTruncated: composed.promptTruncated,
     title: gate.title,
     target,
   };
@@ -435,7 +456,7 @@ async function executeScriptJob(job: Job, options: ExecuteOptions): Promise<Exec
       job,
       options.runId,
       target,
-      gate.prompt,
+      composed.prompt,
       gate.title,
       cwd,
     );

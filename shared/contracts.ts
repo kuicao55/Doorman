@@ -67,7 +67,7 @@ export const JobSchema = z.object({
   /** Executable for `script` mode. Not run through a shell. */
   command: z.string().default(""),
   args: z.array(z.string()).default([]),
-  /** Prompt for `agent` mode. The script contract is not involved. */
+  /** Prompt for `agent` mode. In `script` mode, an optional base prompt (see `composePrompt`). */
   agentPrompt: z.string().default(""),
   /** Optional title for the agent `agent` mode starts. */
   agentTitle: z.string().default(""),

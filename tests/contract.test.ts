@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  composePrompt,
   executeJob,
   expandTemplate,
   jobEnvironment,
@@ -30,7 +31,6 @@ describe("parseGate", () => {
       reason: "found work",
       title: "Thing doer",
       target: { kind: "agent", id: "agent-1" },
-      promptTruncated: false,
     });
   });
 
@@ -45,23 +45,50 @@ describe("parseGate", () => {
     expect(parseGate("   ").kind).toBe("invalid");
   });
 
-  it("rejects a launch with an empty prompt", () => {
-    expect(parseGate('{"launch": true, "prompt": "   "}').kind).toBe("invalid");
-    expect(parseGate('{"launch": true}').kind).toBe("invalid");
+  it("leaves an empty prompt for the job's optional prompt", () => {
+    expect(parseGate('{"launch": true, "prompt": "   "}')).toMatchObject({
+      kind: "launch",
+      prompt: "   ",
+    });
+    expect(parseGate('{"launch": true}')).toMatchObject({ kind: "launch", prompt: "" });
   });
 
   it("rejects an invalid target override", () => {
     const decision = parseGate('{"launch": true, "prompt": "x", "target": {"kind": "nope"}}');
     expect(decision.kind).toBe("invalid");
   });
+});
 
-  it("truncates prompt at 8 KB and flags it", () => {
-    const prompt = "a".repeat(9_000);
-    const decision = parseGate(JSON.stringify({ launch: true, prompt }));
-    expect(decision.kind).toBe("launch");
-    if (decision.kind !== "launch") return;
-    expect(decision.promptTruncated).toBe(true);
-    expect(Buffer.byteLength(decision.prompt, "utf8")).toBeLessThanOrEqual(8 * 1024);
+describe("composePrompt", () => {
+  it("uses the base prompt alone when the script has none", () => {
+    expect(composePrompt("Watch the inbox", "")).toEqual({
+      prompt: "Watch the inbox",
+      promptTruncated: false,
+    });
+  });
+
+  it("uses the script prompt alone when the job has no base prompt", () => {
+    expect(composePrompt("", "Summarize this")).toEqual({
+      prompt: "Summarize this",
+      promptTruncated: false,
+    });
+  });
+
+  it("stacks the base prompt before the script prompt", () => {
+    expect(composePrompt("Reply in Chinese.", "Summarize this")).toEqual({
+      prompt: "Reply in Chinese.\n\nSummarize this",
+      promptTruncated: false,
+    });
+  });
+
+  it("is empty when neither side has text", () => {
+    expect(composePrompt("   ", "")).toEqual({ prompt: "", promptTruncated: false });
+  });
+
+  it("caps the combined prompt at 8 KB and flags it", () => {
+    const result = composePrompt("a".repeat(2_000), "b".repeat(9_000));
+    expect(result.promptTruncated).toBe(true);
+    expect(Buffer.byteLength(result.prompt, "utf8")).toBeLessThanOrEqual(8 * 1024);
   });
 });
 
@@ -104,6 +131,62 @@ describe("job modes", () => {
     });
     expect(result.status).toBe("failed");
     expect(result.reason).toMatch(/prompt/i);
+  });
+});
+
+describe("script job prompts", () => {
+  const scriptJob = (agentPrompt: string, json: string): Job =>
+    JobSchema.parse({
+      id: "job_test",
+      name: "Prompt test",
+      schedule: { kind: "every", everyMs: 30 * 60_000 },
+      command: process.execPath,
+      args: ["-e", `console.log(JSON.stringify(${json}))`],
+      agentPrompt,
+      target: { kind: "new", provider: "pi/test-model" },
+    });
+
+  const fakePaseo = (created: Array<Record<string, unknown>>) =>
+    ({
+      agents: {
+        create: async (options: Record<string, unknown>) => {
+          created.push(options);
+          return { id: "agent_test" };
+        },
+        ref: () => ({ archive: async () => ({ archivedAt: "now" }) }),
+      },
+    }) as never;
+
+  const run = (job: Job, created: Array<Record<string, unknown>>) =>
+    executeJob(job, {
+      getPaseo: async () => fakePaseo(created),
+      runId: "run_test",
+      lastLaunchFailed: false,
+      previousAgentId: null,
+    });
+
+  it("uses the job prompt when the script only says launch: true", async () => {
+    const created: Array<Record<string, unknown>> = [];
+    const result = await run(scriptJob("Watch the inbox", '{"launch": true}'), created);
+    expect(result.status).toBe("launched");
+    expect(created[0]?.prompt).toBe("Watch the inbox");
+  });
+
+  it("stacks the job prompt and the script prompt", async () => {
+    const created: Array<Record<string, unknown>> = [];
+    const result = await run(
+      scriptJob("Reply in Chinese.", '{"launch": true, "prompt": "Summarize this"}'),
+      created,
+    );
+    expect(result.status).toBe("launched");
+    expect(created[0]?.prompt).toBe("Reply in Chinese.\n\nSummarize this");
+  });
+
+  it("rejects a launch when neither side has a prompt", async () => {
+    const created: Array<Record<string, unknown>> = [];
+    const result = await run(scriptJob("   ", '{"launch": true}'), created);
+    expect(result.status).toBe("invalid_contract");
+    expect(created).toHaveLength(0);
   });
 });
 

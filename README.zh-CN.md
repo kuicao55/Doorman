@@ -92,16 +92,16 @@ paseo plugin update doorman
 }
 ```
 
-只有 `launch`、`prompt`、`reason` 是必懂的。`title` 和 `target` 只覆盖这一轮的 job 默认值。
+只有 `launch` 是必须的。prompt 可以来自脚本、job 里选填的 **Prompt**，或两边都有：Doorman 会先把 job 的 prompt 放前面，空一行，再接脚本的 prompt，总长度上限 8 KB。`reason` 可选；`title` 和 `target` 只覆盖这一轮的 job 默认值。
 
-| 脚本情形                                      | 运行状态           | 起 agent？                    |
-| --------------------------------------------- | ------------------ | ----------------------------- |
-| 退出码非 0                                    | `failed`           | 否                            |
-| 退出码 0，stdout 不是 JSON 或缺 `launch`      | `invalid_contract` | 否                            |
-| `launch: false`                               | `quiet`            | 否                            |
-| `launch: true` 但 `prompt` 为空或缺            | `invalid_contract` | 否                            |
-| `launch: true`                                | `launched`         | 起新 agent，或给已有 agent 排队 |
-| `launch: true`，但起 agent 失败                | `launch_failed`    | 否                            |
+| 脚本情形                                             | 运行状态           | 起 agent？                    |
+| ---------------------------------------------------- | ------------------ | ----------------------------- |
+| 退出码非 0                                           | `failed`           | 否                            |
+| 退出码 0，stdout 不是 JSON 或缺 `launch`             | `invalid_contract` | 否                            |
+| `launch: false`                                      | `quiet`            | 否                            |
+| `launch: true`，但脚本和 job 里都没有 prompt         | `invalid_contract` | 否                            |
+| `launch: true`                                       | `launched`         | 起新 agent，或给已有 agent 排队 |
+| `launch: true`，但起 agent 失败                       | `launch_failed`    | 否                            |
 
 默认一律不起 agent。原始 stdout 永远不会被自动当成 prompt。
 
