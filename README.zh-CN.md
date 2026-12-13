@@ -17,15 +17,42 @@
 
 ## 安装
 
+这个仓库就是插件源。在 Paseo 里用 **Settings → Plugins → Install from source** 填
+`github:kuicao55/Doorman`，或者用 CLI：
+
 ```sh
-paseo plugin install /path/to/Doorman
+paseo plugin install github:kuicao55/Doorman
 paseo plugin ls doorman
-paseo plugin logs doorman
+paseo plugin update doorman          # 拉新提交
 ```
 
-改完源码后先 `npm run typecheck && npm test`，再 `paseo plugin reload doorman`。
+开发时改为装本地目录，改完源码先 `npm run typecheck && npm test`，再
+`paseo plugin reload doorman`：
+
+```sh
+paseo plugin install /path/to/Doorman
+```
 
 侧栏打开 Doorman 界面，或在 Command Center 里搜 “Doorman”。
+
+### 任务到底跑在哪台机器？
+
+插件装在**某一个 Paseo daemon** 里，job 就在那台 daemon 上跑，界面标题会显示当前 host。
+要在 Mac mini 上跑，就在 mini 上单独安装一次，然后用 mini 的项目和 profile 建 job。如果
+另一台机器打开 Paseo 后看到了 Doorman，说明那个 app 连的是已经装了插件的 host；job 不会
+在“正在看界面的客户端”上执行。
+
+## 界面
+
+- **任务列表** — 名称、计划、下次运行、上次结果和一行原因。侧栏红点表示有 job 在失败，
+  打开界面即清除。
+- **任务详情** — 状态、最近 20 次运行（每次一根细条）、运行输出、脚本、项目、agent、
+  超时。**Run now** 立即跑一次脚本闸门。
+- **新建任务** — 名称、项目、脚本（可在 daemon 主机上浏览文件）、计划、agent。选
+  `.py`、`.sh`、`.js` 或 `.rb` 会自动配上解释器。Advanced 里放环境变量、超时、时区和
+  自定义 provider/model。
+- **Agent** — 选一个 Paseo 里保存的 agent profile，复用它的 provider、model、mode、
+  thinking、options 和 system prompt；也可以选 **Custom provider** 自己填。
 
 ## 脚本契约
 
@@ -80,7 +107,8 @@ python3 examples/gate.py /tmp/doorman-demo-trigger     # launch
 
 ### 目标
 
-- `{ "kind": "new", "provider": "pi" }` — 起新 agent。`provider` 可以写成 `provider/model`；只写 provider 时，Doorman 会向 daemon 要该 provider 的模型列表并取第一个，除非 job 指定了 `model`。`cwd` 默认用 job 的工作目录。agent 会带上 label `doorman/job=<job id>` 和 metadata `{ jobId, runId }`。可选「archive previous」会归档这条 job 上一轮起的 agent。
+- `{ "kind": "new", "profileId": "<id>" }` — 用 Paseo 里保存的 agent profile 起新 agent。Doorman 复制 profile 的 provider、model、mode、thinking、options 和 system prompt，再填入脚本给的 prompt。profile 必须存在于这台 daemon；`profileName` 只用于显示，`cwd` 默认用 job 的工作目录。
+- `{ "kind": "new", "provider": "pi" }` — 不用 profile，直接起新 agent。`provider` 可以写成 `provider/model`；只写 provider 时，Doorman 会向 daemon 要该 provider 的模型列表并取第一个，除非 job 指定了 `model`。agent 会带上 label `doorman/job=<job id>` 和 metadata `{ jobId, runId }`。可选「archive previous」会归档这条 job 上一轮起的 agent。
 - `{ "kind": "agent", "id": "<agent id>" }` — 给已有 agent 发一条。消息排在它当前轮之后（`activeTurnBehavior: "queue"`），绝不打断。
 
 ## 限额
@@ -93,7 +121,8 @@ python3 examples/gate.py /tmp/doorman-demo-trigger     # launch
 
 ## v1 的边界
 
-- 这是一个本机的、无沙箱的命令执行器。不发布到 Paseo 插件目录，只从本文件夹安装。
+- 这是一个本机的、无沙箱的命令执行器。不发布到 Paseo 插件目录，从 Git 源或本地 checkout 安装。
+- job 和脚本路径都属于 daemon 主机：文件浏览器列的是那台机器的文件系统，agent profile 也读那台机器的 daemon 配置。
 - 插件 server 只在 handler/hook 上下文里拿到 Paseo SDK 连接，定时运行用最近一次。daemon 在跑但完全没有 Paseo 客户端连着、也没有 agent 活动时，起 agent 可能报 `No Paseo connection yet`；打开一次 app 即可。quiet 和 failed 运行不需要连接。
 - job settings 是 host scope：每台 daemon 各一份。跨机器用 Export/Import。
 

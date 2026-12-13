@@ -9,8 +9,15 @@ import { z } from "zod";
 export const JobTargetSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("new"),
-    /** Provider id, or `provider/model`. A bare provider resolves to its first listed model. */
-    provider: z.string().min(1),
+    /** A saved Paseo profile on this host. It supplies provider, model, mode and options. */
+    profileId: z.string().optional(),
+    /** The profile's display name, kept so the job reads well if the profile is renamed. */
+    profileName: z.string().optional(),
+    /**
+     * Provider id, or `provider/model`, when no profile is selected. A bare provider resolves
+     * to its first listed model.
+     */
+    provider: z.string().default(""),
     /** Model id to append to `provider`. Optional; a `provider/model` string wins. */
     model: z.string().optional(),
     /** Overrides the job's cwd for the created agent. Supports `${VAR}` placeholders. */
@@ -149,6 +156,58 @@ export const RunNowRpc = defineRpc({
     reason: z.string().optional(),
   }),
 });
+
+/** A saved agent profile from the daemon config. */
+export const ProfileSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  provider: z.string(),
+  model: z.string().nullable(),
+});
+export type ProfileSummary = z.infer<typeof ProfileSummarySchema>;
+
+/** A Paseo project on this host, used as the job's working directory. */
+export const ProjectSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  path: z.string(),
+});
+export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
+
+export const SetupRpc = defineRpc({
+  name: "doorman.setup",
+  input: z.object({}),
+  output: z.object({
+    profiles: z.array(ProfileSummarySchema),
+    projects: z.array(ProjectSummarySchema),
+    home: z.string(),
+    /** Read failures (for example an unreachable host), shown in the editor. */
+    errors: z.array(z.string()),
+  }),
+});
+export type SetupResult = z.infer<typeof SetupRpc.output>;
+
+export const BrowseEntrySchema = z.object({
+  name: z.string(),
+  path: z.string(),
+  kind: z.enum(["dir", "file", "other"]),
+  executable: z.boolean(),
+});
+export type BrowseEntry = z.infer<typeof BrowseEntrySchema>;
+
+export const BrowseRpc = defineRpc({
+  name: "doorman.browse",
+  input: z.object({
+    path: z.string().optional(),
+  }),
+  output: z.object({
+    path: z.string(),
+    parent: z.string().nullable(),
+    entries: z.array(BrowseEntrySchema),
+    error: z.string().nullable(),
+  }),
+});
+export type BrowseResult = z.infer<typeof BrowseRpc.output>;
 
 export const ClearBadgeRpc = defineRpc({
   name: "doorman.clear-badge",

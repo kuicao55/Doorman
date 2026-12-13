@@ -22,16 +22,44 @@ process.
 
 ## Install
 
+This repository is the plugin source. Install it in Paseo with **Settings → Plugins → Install
+from source** and the source `github:kuicao55/Doorman`, or from the CLI:
+
 ```sh
-paseo plugin install /path/to/Doorman
+paseo plugin install github:kuicao55/Doorman
 paseo plugin ls doorman
-paseo plugin logs doorman
+paseo plugin update doorman          # pull a newer commit
 ```
 
-After editing the source, run `npm run typecheck && npm test`, then
-`paseo plugin reload doorman`.
+For development, install the working directory instead and reload it after edits:
+
+```sh
+paseo plugin install /path/to/Doorman
+npm run typecheck && npm test
+paseo plugin reload doorman
+```
 
 Open the Doorman screen from the sidebar, or Command Center → "Doorman".
+
+### Which host runs the job?
+
+A plugin is installed into **one Paseo daemon**, and its jobs run on that daemon. The screen
+header shows the host. Installing Doorman on the Mac mini is a separate install: add it there,
+then create jobs there with the mini's projects and profiles. If Doorman appears after opening
+Paseo on another machine, that app is connected to the host where it is installed. Jobs never
+execute on the client device that happens to be viewing the screen.
+
+## The screen
+
+- **Job list** — name, schedule, next run, last result, and a one-line reason. A red count in
+  the sidebar means a job is failing; opening the screen clears it.
+- **Job detail** — status, recent 20 runs (one thin bar per run), run output, script, project,
+  agent, and timeout. **Run now** runs the gate immediately.
+- **New job** — name, project, script (with a file browser on the daemon host), schedule, and
+  agent. Choosing a `.py`, `.sh`, `.js`, or `.rb` file sets its interpreter automatically.
+  Advanced holds the environment, timeout, time zone, and custom provider/model.
+- **Agent** — pick a saved Paseo agent profile to reuse its provider, model, mode, thinking
+  option, options, and system prompt; or choose **Custom provider** and type one.
 
 ## Script contract
 
@@ -100,9 +128,13 @@ how one exported job document can follow a repository path that differs per mach
 
 ### Agent targets
 
-- `{ "kind": "new", "provider": "pi" }` — create an agent. `provider` may be `provider/model`;
-  with a bare provider, Doorman asks the daemon for that provider's model list and uses the
-  first entry, unless the job sets `model`. `cwd` defaults to the job's working directory.
+- `{ "kind": "new", "profileId": "<id>" }` — create an agent from a saved Paseo profile. Doorman
+  copies the profile's provider, model, mode, thinking option, options, and system prompt, then
+  sets the script's prompt. The profile must exist on the daemon host. `profileName` is kept for
+  display, and `cwd` defaults to the job's working directory.
+- `{ "kind": "new", "provider": "pi" }` — create an agent without a profile. `provider` may be
+  `provider/model`; with a bare provider, Doorman asks the daemon for that provider's model list
+  and uses the first entry, unless the job sets `model`.
   The agent is created with label `doorman/job=<job id>` and metadata `{ jobId, runId }`.
   Optional **archive previous** archives the agent this job created last time.
 - `{ "kind": "agent", "id": "<agent id>" }` — send the prompt to an existing agent. The message
@@ -119,8 +151,10 @@ how one exported job document can follow a repository path that differs per mach
 
 ## Notes and limits of v1
 
-- This is a local, unsandboxed command runner. It is not published or submitted to the plugin
-  registry; install it from this folder.
+- This is a local, unsandboxed command runner. It is not published to the plugin registry; install
+  it from its Git source or a checkout.
+- Jobs and script paths belong to the daemon host. The script file browser lists that host's
+  filesystem, and saved Paseo profiles are read from that host's daemon config.
 - The plugin server receives a Paseo SDK connection in handler/hook contexts. Scheduled runs use
   the latest one. If the daemon runs with no Paseo client attached and no agent activity, a
   launch can report `No Paseo connection yet`; opening the app once fixes it. Quiet and failed

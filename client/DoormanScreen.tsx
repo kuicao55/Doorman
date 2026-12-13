@@ -18,24 +18,31 @@ import {
   View,
 } from "react-native";
 import {
+  BrowseRpc,
   ClearBadgeRpc,
   JobSchema,
   JobsSettings,
   RunNowRpc,
+  SetupRpc,
   StateRpc,
   newJobId,
+  type BrowseResult,
   type Job,
   type JobRuntime,
   type JobTarget,
+  type ProfileSummary,
+  type ProjectSummary,
   type RunRecord,
   type RunStatus,
 } from "../shared/contracts";
 
-/* --------------------------------------------------------------------------------------------
- * Formatting and status vocabulary
- * ------------------------------------------------------------------------------------------ */
+/**
+ * Doorman's screen, deliberately built as a short list, a short detail page and one simple
+ * form. The script is the gate; everything else here just schedules it and reads its answer.
+ */
 
 const MONO = Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" });
+const SCRIPT_EXTENSIONS = [".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php"];
 
 interface Theme {
   colors: {
@@ -53,7 +60,7 @@ interface Theme {
   };
 }
 
-type Tone = "success" | "muted" | "danger" | "accent" | "none";
+type Tone = "success" | "muted" | "danger" | "accent" | "plain";
 
 interface StatusLook {
   label: string;
@@ -73,11 +80,11 @@ function statusLook(status: RunStatus | null, running = false): StatusLook {
     case "failed":
       return { label: "Failed", icon: "CircleX", tone: "danger" };
     case "invalid_contract":
-      return { label: "Bad contract", icon: "CircleHelp", tone: "danger" };
+      return { label: "Bad output", icon: "CircleHelp", tone: "danger" };
     case "launch_failed":
       return { label: "Launch failed", icon: "CircleAlert", tone: "danger" };
     default:
-      return { label: "Not run yet", icon: "Circle", tone: "none" };
+      return { label: "Not run", icon: "Circle", tone: "plain" };
   }
 }
 
@@ -96,51 +103,30 @@ function toneColor(tone: Tone, theme: Theme): string {
   }
 }
 
-function stripColor(status: RunStatus, theme: Theme): string {
-  return toneColor(statusLook(status).tone, theme);
-}
-
-interface Summary {
-  launched: number;
-  quiet: number;
+interface Counts {
+  ok: number;
   failed: number;
   running: number;
   settled: number;
-  ok: number;
-  rate: number | null;
 }
 
-function summarize(statuses: RunStatus[]): Summary {
-  let launched = 0;
-  let quiet = 0;
+function countRuns(statuses: RunStatus[]): Counts {
+  let ok = 0;
   let failed = 0;
   let running = 0;
   for (const status of statuses) {
-    if (status === "launched") launched += 1;
-    else if (status === "quiet") quiet += 1;
+    if (status === "launched" || status === "quiet") ok += 1;
     else if (status === "running") running += 1;
     else failed += 1;
   }
-  const settled = launched + quiet + failed;
-  const ok = launched + quiet;
-  return {
-    launched,
-    quiet,
-    failed,
-    running,
-    settled,
-    ok,
-    rate: settled ? Math.round((ok / settled) * 100) : null,
-  };
+  return { ok, failed, running, settled: ok + failed };
 }
 
-function summaryText(summary: Summary): string {
-  if (summary.settled === 0 && summary.running === 0) return "No runs yet";
-  const parts: string[] = [];
-  if (summary.ok) parts.push(`${summary.ok} ok`);
-  if (summary.failed) parts.push(`${summary.failed} failed`);
-  if (summary.running) parts.push(`${summary.running} running`);
-  return parts.join(" · ") || "No runs yet";
+function countsText(counts: Counts): string {
+  const parts = [`${counts.ok} ok`];
+  if (counts.failed) parts.push(`${counts.failed} failed`);
+  if (counts.running) parts.push(`${counts.running} running`);
+  return parts.join(" · ");
 }
 
 function pad(value: number): string {
@@ -161,7 +147,7 @@ function formatDuration(ms: number): string {
   return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
 }
 
-function formatRelative(at: number | null, now: number): string {
+function relative(at: number | null, now: number): string {
   if (at === null) return "—";
   const delta = at - now;
   const abs = Math.abs(delta);
@@ -177,59 +163,75 @@ function formatRelative(at: number | null, now: number): string {
   });
 }
 
-function nextText(nextRunAt: number | null, now: number): string {
-  return nextRunAt === null ? "Not scheduled" : `Next ${formatRelative(nextRunAt, now)}`;
-}
-
-function lastText(lastRunAt: number | null, now: number): string {
-  return lastRunAt === null ? "Never run" : `Last run ${formatRelative(lastRunAt, now)}`;
-}
-
-/** A compact reading of the common cron shapes; anything else shows the raw expression. */
 function describeSchedule(job: Job): string {
-  if (job.schedule.kind === "every") {
-    return `every ${formatDuration(job.schedule.everyMs)}`;
-  }
+  if (job.schedule.kind === "every") return `every ${formatDuration(job.schedule.everyMs)}`;
   const expression = job.schedule.expression.trim();
   const fields = expression.split(/\s+/u);
-  if (fields.length !== 5) return `cron ${expression}`;
+  if (fields.length !== 5) return expression;
   const [minute, hour, dom, month, dow] = fields as [string, string, string, string, string];
   const all = (values: string[]) => values.every((value) => value === "*");
   if (all(fields)) return "every minute";
-  const minuteStep = /^\*\/(\d+)$/u.exec(minute);
-  if (minuteStep && all([hour, dom, month, dow])) return `every ${minuteStep[1]} min`;
-  const numeric = (value: string) => /^\d+$/u.test(value);
-  if (numeric(minute) && hour === "*" && all([dom, month, dow])) {
+  const step = /^\*\/(\d+)$/u.exec(minute);
+  if (step && all([hour, dom, month, dow])) return `every ${step[1]} min`;
+  if (/^\d+$/u.test(minute) && hour === "*" && all([dom, month, dow])) {
     return `hourly at :${pad(Number(minute))}`;
   }
-  if (numeric(minute) && numeric(hour) && all([dom, month, dow])) {
+  if (/^\d+$/u.test(minute) && /^\d+$/u.test(hour) && all([dom, month, dow])) {
     return `daily at ${pad(Number(hour))}:${pad(Number(minute))}`;
   }
-  if (numeric(minute) && numeric(hour) && all([month]) && !all([dom, dow])) {
-    return `cron ${expression} · ${pad(Number(hour))}:${pad(Number(minute))}`;
-  }
-  return `cron ${expression}`;
+  return expression;
 }
 
-function formatEveryInput(everyMs: number): string {
-  const minutes = everyMs / 60_000;
-  return Number.isInteger(minutes) ? String(minutes) : String(Math.round(minutes));
+function nextText(nextRunAt: number | null, now: number): string {
+  return nextRunAt === null ? "not scheduled" : `next ${relative(nextRunAt, now)}`;
+}
+
+function lastText(lastRunAt: number | null, now: number): string {
+  return lastRunAt === null ? "never run" : `last ${relative(lastRunAt, now)}`;
+}
+
+function targetText(job: Job): string {
+  if (job.target.kind === "agent") return `agent ${job.target.id}`;
+  if (job.target.profileId) {
+    return `profile ${job.target.profileName ?? job.target.profileId}`;
+  }
+  const model = job.target.model ? `/${job.target.model}` : "";
+  return job.target.provider ? `${job.target.provider}${model}` : "no agent selected";
+}
+
+function firstLine(value: string | null): string | null {
+  if (!value) return null;
+  const line = value.split("\n")[0]?.trim() ?? "";
+  return line.length > 200 ? `${line.slice(0, 197)}…` : line || null;
+}
+
+function hasScriptExtension(name: string): boolean {
+  const lower = name.toLowerCase();
+  return SCRIPT_EXTENSIONS.some((extension) => lower.endsWith(extension));
+}
+
+function interpreterFor(path: string): string | null {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".py")) return "python3";
+  if (lower.endsWith(".sh") || lower.endsWith(".bash")) return "bash";
+  if (lower.endsWith(".zsh")) return "zsh";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "node";
+  if (lower.endsWith(".rb")) return "ruby";
+  if (lower.endsWith(".pl")) return "perl";
+  if (lower.endsWith(".php")) return "php";
+  return null;
 }
 
 /* --------------------------------------------------------------------------------------------
  * Styles
  * ------------------------------------------------------------------------------------------ */
 
-function useDoormanStyles(theme: Theme, compact: boolean) {
+function useStyles(theme: Theme, compact: boolean) {
   return useMemo(
     () =>
       StyleSheet.create({
-        screen: {
-          flex: 1,
-          backgroundColor: theme.colors.surface0,
-          flexDirection: compact ? "column" : "row",
-        },
-        topbar: {
+        screen: { flex: 1, backgroundColor: theme.colors.surface0 },
+        header: {
           paddingHorizontal: 16,
           paddingVertical: 12,
           borderBottomWidth: 1,
@@ -238,47 +240,49 @@ function useDoormanStyles(theme: Theme, compact: boolean) {
           alignItems: "center",
           gap: 12,
         },
-        topbarTitle: { color: theme.colors.foreground, fontSize: 18, fontWeight: "600" },
-        topbarSub: { color: theme.colors.foregroundMuted, fontSize: 12, marginTop: 1 },
-        grow: { flex: 1 },
+        title: { color: theme.colors.foreground, fontSize: 20, fontWeight: "700", flexShrink: 1 },
+        subtitle: { color: theme.colors.foregroundMuted, fontSize: 11, marginTop: 1 },
         body: { flex: 1, flexDirection: compact ? "column" : "row" },
-        listPane: {
+        list: {
           width: compact ? "100%" : 320,
-          maxHeight: compact ? undefined : undefined,
           borderRightWidth: compact ? 0 : 1,
           borderColor: theme.colors.border,
         },
+        listCompact: { flex: 1 },
+        listScroll: { flexGrow: 1 },
         listFooter: {
-          padding: 12,
+          paddingHorizontal: 16,
+          paddingVertical: 10,
           borderTopWidth: 1,
           borderColor: theme.colors.border,
           flexDirection: "row",
-          gap: 8,
+          gap: 18,
         },
         detailPane: { flex: 1, minWidth: 0 },
-        detailScroll: { padding: 20, gap: 16 },
+        detailScroll: { padding: 20, gap: 22, paddingBottom: 40 },
+        row: { flexDirection: "row", alignItems: "center", gap: 8 },
+        wrap: { flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" },
+        grow: { flex: 1, minWidth: 0 },
         text: { color: theme.colors.foreground, fontSize: 13 },
         muted: { color: theme.colors.foregroundMuted, fontSize: 12 },
+        small: { color: theme.colors.foregroundMuted, fontSize: 11 },
         section: {
           color: theme.colors.foregroundMuted,
           fontSize: 11,
-          letterSpacing: 0.6,
           fontWeight: "600",
+          letterSpacing: 0.4,
         },
-        row: { flexDirection: "row", alignItems: "center", gap: 8 },
-        wrap: { flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" },
-        dot: { width: 7, height: 7, borderRadius: 4 },
-        card: {
-          paddingHorizontal: 14,
+        jobRow: {
+          paddingHorizontal: 16,
           paddingVertical: 12,
           borderBottomWidth: 1,
           borderColor: theme.colors.border,
-          gap: 6,
+          gap: 4,
         },
-        cardActive: { backgroundColor: theme.colors.surface2 },
-        cardName: { color: theme.colors.foreground, fontSize: 14, fontWeight: "600", flexShrink: 1 },
-        cardMeta: { color: theme.colors.foregroundMuted, fontSize: 11 },
-        chip: {
+        jobRowActive: { backgroundColor: theme.colors.surface2 },
+        jobName: { color: theme.colors.foreground, fontSize: 14, fontWeight: "600", flexShrink: 1 },
+        jobMeta: { color: theme.colors.foregroundMuted, fontSize: 11 },
+        pill: {
           flexDirection: "row",
           alignItems: "center",
           gap: 5,
@@ -287,72 +291,54 @@ function useDoormanStyles(theme: Theme, compact: boolean) {
           borderRadius: 999,
           borderWidth: 1,
         },
-        chipText: { fontSize: 11, fontWeight: "600" },
-        chipQuiet: {
-          borderColor: theme.colors.border,
-          color: theme.colors.foregroundMuted,
-        },
-        strip: { flexDirection: "row", gap: 2, height: 8, marginTop: 2 },
+        pillText: { fontSize: 11, fontWeight: "600" },
+        dot: { width: 7, height: 7, borderRadius: 4 },
+        strip: { flexDirection: "row", gap: 2, height: 6 },
         stripBar: { flex: 1, borderRadius: 2 },
-        legend: { flexDirection: "row", flexWrap: "wrap", gap: 12, marginTop: 8 },
-        legendItem: { flexDirection: "row", alignItems: "center", gap: 5 },
-        legendText: { color: theme.colors.foregroundMuted, fontSize: 11 },
-        hero: {
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          borderRadius: 12,
-          backgroundColor: theme.colors.surface1,
-          padding: 16,
-          gap: 12,
-        },
-        heroTitle: { color: theme.colors.foreground, fontSize: 22, fontWeight: "600" },
-        heroMeta: { color: theme.colors.foregroundMuted, fontSize: 12 },
-        heroReason: { color: theme.colors.foreground, fontSize: 13 },
-        rateRow: { flexDirection: "row", alignItems: "flex-end", gap: 12 },
-        rateNumber: { color: theme.colors.foreground, fontSize: 30, fontWeight: "700" },
-        rateLabel: { color: theme.colors.foregroundMuted, fontSize: 11, marginBottom: 5 },
-        rateStats: { flex: 1, gap: 2 },
-        rateStatsText: { color: theme.colors.foregroundMuted, fontSize: 12 },
-        pill: {
-          paddingHorizontal: 11,
-          paddingVertical: 7,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-        },
-        pillPrimary: {
+        button: {
           paddingHorizontal: 12,
           paddingVertical: 7,
-          borderRadius: 999,
-          backgroundColor: theme.colors.accent,
-        },
-        pillText: { color: theme.colors.foreground, fontSize: 12 },
-        pillPrimaryText: { color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" },
-        pillDangerText: { color: theme.colors.statusDanger, fontSize: 12 },
-        mutedAction: { color: theme.colors.foregroundMuted, fontSize: 12, padding: 6 },
-        block: {
+          borderRadius: 8,
           borderWidth: 1,
           borderColor: theme.colors.border,
-          borderRadius: 10,
-          padding: 14,
-          gap: 8,
-          backgroundColor: theme.colors.surface1,
+          alignItems: "center",
         },
+        buttonPrimary: {
+          paddingHorizontal: 12,
+          paddingVertical: 7,
+          borderRadius: 8,
+          backgroundColor: theme.colors.accent,
+          alignItems: "center",
+        },
+        buttonText: { color: theme.colors.foreground, fontSize: 12, fontWeight: "600" },
+        buttonPrimaryText: {
+          color: theme.colors.accentForeground,
+          fontSize: 12,
+          fontWeight: "600",
+        },
+        buttonDisabled: { opacity: 0.4 },
+        link: { color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 2 },
+        danger: { color: theme.colors.statusDanger, fontSize: 12 },
+        divider: { height: 1, backgroundColor: theme.colors.border },
         runRow: {
+          paddingVertical: 8,
           borderBottomWidth: 1,
           borderColor: theme.colors.border,
-          paddingVertical: 8,
           gap: 4,
         },
-        runTime: { color: theme.colors.foregroundMuted, fontSize: 11 },
-        runReason: { color: theme.colors.foregroundMuted, fontSize: 12 },
-        code: { color: theme.colors.foreground, fontSize: 11, fontFamily: MONO },
-        codeBlock: {
-          backgroundColor: theme.colors.surface2,
+        runHead: { flexDirection: "row", alignItems: "center", gap: 8 },
+        runMeta: { color: theme.colors.foregroundMuted, fontSize: 11 },
+        details: {
+          backgroundColor: theme.colors.surface1,
           borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
           padding: 10,
           gap: 6,
         },
+        code: { color: theme.colors.foreground, fontFamily: MONO, fontSize: 11 },
+        field: { gap: 4 },
+        label: { color: theme.colors.foregroundMuted, fontSize: 11 },
         input: {
           borderWidth: 1,
           borderColor: theme.colors.border,
@@ -363,29 +349,32 @@ function useDoormanStyles(theme: Theme, compact: boolean) {
           backgroundColor: theme.colors.surface0,
           fontSize: 13,
         },
-        inputMulti: { minHeight: 68, textAlignVertical: "top" },
-        label: { color: theme.colors.foregroundMuted, fontSize: 11, marginBottom: 4 },
-        field: { gap: 2 },
-        divider: { height: 1, backgroundColor: theme.colors.border },
-        empty: { padding: 24, gap: 8, alignItems: "center" },
-        emptyTitle: { color: theme.colors.foreground, fontSize: 15, fontWeight: "600" },
-        emptyText: { color: theme.colors.foregroundMuted, fontSize: 12, textAlign: "center" },
-        back: {
+        inputMulti: { minHeight: 58, textAlignVertical: "top" },
+        pickerRow: {
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          borderRadius: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 9,
           flexDirection: "row",
           alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 12,
-          paddingVertical: 10,
-          borderBottomWidth: 1,
+          gap: 8,
+          backgroundColor: theme.colors.surface0,
+        },
+        choice: {
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          borderRadius: 999,
+          borderWidth: 1,
           borderColor: theme.colors.border,
         },
-        backText: { color: theme.colors.foregroundMuted, fontSize: 12 },
-        accordionHead: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          paddingVertical: 4,
-        },
+        choiceActive: { borderColor: theme.colors.accent, backgroundColor: theme.colors.accent },
+        choiceText: { color: theme.colors.foreground, fontSize: 12 },
+        choiceActiveText: { color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" },
+        empty: { padding: 24, gap: 8 },
+        emptyTitle: { color: theme.colors.foreground, fontSize: 16, fontWeight: "600" },
+        emptyText: { color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 },
+        back: { flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 4 },
         badge: {
           minWidth: 18,
           height: 18,
@@ -396,19 +385,50 @@ function useDoormanStyles(theme: Theme, compact: boolean) {
           backgroundColor: theme.colors.statusDanger,
         },
         badgeText: { color: "#fff", fontSize: 11, fontWeight: "600" },
-        dangerText: { color: theme.colors.statusDanger, fontSize: 13 },
+        settingLine: { flexDirection: "row", gap: 10, paddingVertical: 5 },
+        settingLabel: { width: 96, color: theme.colors.foregroundMuted, fontSize: 12 },
+        settingValue: { flex: 1, minWidth: 0, color: theme.colors.foreground, fontSize: 12 },
       }),
     [theme, compact],
   );
 }
 
-type Styles = ReturnType<typeof useDoormanStyles>;
+type Styles = ReturnType<typeof useStyles>;
 
 /* --------------------------------------------------------------------------------------------
- * Shared bits
+ * Small pieces
  * ------------------------------------------------------------------------------------------ */
 
-function StatusChip({
+function Button({
+  label,
+  onPress,
+  primary,
+  disabled,
+  styles,
+  accessibilityLabel,
+}: {
+  label: string;
+  onPress: () => void;
+  primary?: boolean;
+  disabled?: boolean;
+  styles: Styles;
+  accessibilityLabel?: string;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityState={{ disabled: Boolean(disabled) }}
+      disabled={disabled}
+      onPress={onPress}
+      style={[primary ? styles.buttonPrimary : styles.button, disabled ? styles.buttonDisabled : null]}
+    >
+      <Text style={primary ? styles.buttonPrimaryText : styles.buttonText}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function StatusPill({
   status,
   running,
   theme,
@@ -422,125 +442,96 @@ function StatusChip({
   const look = statusLook(status, running);
   const color = toneColor(look.tone, theme);
   return (
-    <View style={[styles.chip, { borderColor: color }]}>
+    <View style={[styles.pill, { borderColor: color }]}>
       <Icon name={look.icon} size={11} color={color} />
-      <Text style={[styles.chipText, { color }]}>{look.label}</Text>
+      <Text style={[styles.pillText, { color }]}>{look.label}</Text>
     </View>
   );
 }
 
-function StatusStrip({
-  statuses,
-  theme,
-  styles,
-}: {
-  statuses: RunStatus[];
-  theme: Theme;
-  styles: Styles;
-}) {
-  const summary = summarize(statuses);
-  if (statuses.length === 0) {
-    return <Text style={styles.muted}>No runs yet</Text>;
-  }
-  const entries: Array<[string, number, Tone]> = [];
-  if (summary.launched) entries.push(["launched", summary.launched, "success"]);
-  if (summary.quiet) entries.push(["quiet", summary.quiet, "muted"]);
-  if (summary.failed) entries.push(["failed", summary.failed, "danger"]);
-  if (summary.running) entries.push(["running", summary.running, "accent"]);
+function Strip({ statuses, theme, styles }: { statuses: RunStatus[]; theme: Theme; styles: Styles }) {
+  if (statuses.length === 0) return null;
   return (
-    <View style={{ gap: 0 }}>
-      <View
-        style={styles.strip}
-        accessible
-        accessibilityRole="image"
-        accessibilityLabel={`Run history, last ${statuses.length}: ${summaryText(summary)}`}
-      >
-        {statuses.map((status, index) => (
-          <View
-            key={`${index}-${status}`}
-            style={[styles.stripBar, { backgroundColor: stripColor(status, theme) }]}
-          />
-        ))}
-      </View>
-      <View style={styles.legend}>
-        {entries.map(([label, count, tone]) => (
-          <View key={label} style={styles.legendItem}>
-            <View style={[styles.dot, { backgroundColor: toneColor(tone, theme) }]} />
-            <Text style={styles.legendText}>
-              {label} {count}
-            </Text>
-          </View>
-        ))}
-      </View>
+    <View
+      style={styles.strip}
+      accessible
+      accessibilityRole="image"
+      accessibilityLabel={`Last ${statuses.length} runs: ${countsText(countRuns(statuses))}`}
+    >
+      {statuses.map((status, index) => (
+        <View
+          key={`${index}-${status}`}
+          style={[styles.stripBar, { backgroundColor: toneColor(statusLook(status).tone, theme) }]}
+        />
+      ))}
     </View>
   );
 }
 
-function SuccessTile({
-  statuses,
-  theme,
-  styles,
-}: {
-  statuses: RunStatus[];
-  theme: Theme;
-  styles: Styles;
-}) {
-  const summary = summarize(statuses);
-  return (
-    <View style={styles.rateRow}>
-      <View>
-        <Text style={styles.rateNumber}>
-          {summary.rate === null ? "—" : `${summary.rate}%`}
-        </Text>
-        <Text style={styles.rateLabel}>success rate</Text>
-      </View>
-      <View style={styles.rateStats}>
-        <Text style={styles.rateStatsText}>
-          {summary.ok} ok · {summary.failed} failed
-          {summary.running ? ` · ${summary.running} running` : ""}
-        </Text>
-        <Text style={styles.rateStatsText}>
-          Last {statuses.length} run{statuses.length === 1 ? "" : "s"}
-        </Text>
-      </View>
-    </View>
-  );
-}
-
-function Button({
+function Choice({
   label,
+  active,
   onPress,
-  primary,
-  danger,
-  disabled,
   styles,
-  accessibilityLabel,
 }: {
   label: string;
+  active: boolean;
   onPress: () => void;
-  primary?: boolean;
-  danger?: boolean;
-  disabled?: boolean;
   styles: Styles;
-  accessibilityLabel?: string;
 }) {
-  const base = primary ? styles.pillPrimary : styles.pill;
-  const textStyle = primary
-    ? styles.pillPrimaryText
-    : danger
-      ? styles.pillDangerText
-      : styles.pillText;
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel ?? label}
-      accessibilityState={{ disabled: Boolean(disabled) }}
-      disabled={disabled}
+      accessibilityState={{ selected: active }}
       onPress={onPress}
-      style={[base, disabled ? { opacity: 0.45 } : null]}
+      style={[styles.choice, active ? styles.choiceActive : null]}
     >
-      <Text style={textStyle}>{label}</Text>
+      <Text style={active ? styles.choiceActiveText : styles.choiceText}>{label}</Text>
     </Pressable>
+  );
+}
+
+function SettingLine({ label, value, styles }: { label: string; value: string; styles: Styles }) {
+  return (
+    <View style={styles.settingLine}>
+      <Text style={styles.settingLabel}>{label}</Text>
+      <Text style={styles.settingValue}>{value}</Text>
+    </View>
+  );
+}
+
+function Field({
+  label,
+  value,
+  onChange,
+  placeholder,
+  multiline,
+  keyboardType,
+  styles,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  multiline?: boolean;
+  keyboardType?: "default" | "numeric" | "numbers-and-punctuation";
+  styles: Styles;
+}) {
+  return (
+    <View style={styles.field}>
+      <Text style={styles.label}>{label}</Text>
+      <TextInput
+        value={value}
+        onChangeText={onChange}
+        placeholder={placeholder}
+        placeholderTextColor={styles.muted.color}
+        multiline={multiline}
+        keyboardType={keyboardType}
+        autoCapitalize="none"
+        autoCorrect={false}
+        style={[styles.input, multiline ? styles.inputMulti : null]}
+      />
+    </View>
   );
 }
 
@@ -548,29 +539,29 @@ function Button({
  * Screen
  * ------------------------------------------------------------------------------------------ */
 
-function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
+function DoormanScreen({ theme, host, layout, params }: PluginScreenProps) {
   const toast = useToast();
+  const styles = useStyles(theme, layout.compact);
   const settings = useSettings(JobsSettings);
   const queryClient = useQueryClient();
   const stateRpc = useRpc(StateRpc);
   const runNowRpc = useRpc(RunNowRpc);
   const clearBadgeRpc = useRpc(ClearBadgeRpc);
-  const styles = useDoormanStyles(theme, layout.compact);
+  const setupRpc = useRpc(SetupRpc);
 
   const jobs: Job[] = settings.status === "ready" ? settings.values.jobs : [];
   const [selectedId, setSelectedId] = useState<string | null>(params.jobId ?? null);
+  const [editing, setEditing] = useState<Job | null>(null);
+  const [editorKey, setEditorKey] = useState(0);
+  const [deleting, setDeleting] = useState<Job | null>(null);
+  const [jsonMode, setJsonMode] = useState<"export" | "import" | null>(null);
+
   useEffect(() => {
-    // Notifications open this screen with `params.jobId`; follow it if the screen is already mounted.
     if (params.jobId) setSelectedId(params.jobId);
   }, [params.jobId]);
-  const [editingJob, setEditingJob] = useState<Job | null>(null);
-  const [editorKey, setEditorKey] = useState(0);
-  const [jsonMode, setJsonMode] = useState<"export" | "import" | null>(null);
-  const [deletingJob, setDeletingJob] = useState<Job | null>(null);
-  const [showConfig, setShowConfig] = useState(false);
 
   const desktopId = selectedId ?? jobs[0]?.id ?? null;
-  const focusId = layout.compact ? (selectedId ? selectedId : null) : desktopId;
+  const focusId = layout.compact ? selectedId : desktopId;
   const selected = focusId ? jobs.find((job) => job.id === focusId) ?? null : null;
 
   const stateQuery = useQuery({
@@ -584,15 +575,19 @@ function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
   const runtime = focusId ? runtimeOf(focusId) : undefined;
   const runs = state?.recentRuns ?? [];
 
+  const setupQuery = useQuery({
+    queryKey: ["doorman", "setup"],
+    queryFn: () => setupRpc({}),
+    staleTime: 60_000,
+  });
+
   const clearBadge = useMutation({
     mutationFn: () => clearBadgeRpc({}),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["doorman"] });
-    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["doorman"] }),
   });
   useEffect(() => {
     clearBadge.mutate();
-    // Once per screen mount: opening the screen clears the failure badge.
+    // Opening the screen clears the failure badge once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -616,7 +611,7 @@ function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
     }
     const saved = await settings.save({ jobs: next }, settings.revision);
     if (!saved) {
-      toast.error(settings.saveError ?? "Could not save jobs; another client may have changed them");
+      toast.error(settings.saveError ?? "Could not save. Another client may have changed the jobs.");
     }
     return saved;
   };
@@ -630,7 +625,7 @@ function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
   const removeJob = async (job: Job) => {
     const next = jobs.filter((item) => item.id !== job.id);
     if (await saveJobs(next)) {
-      setDeletingJob(null);
+      setDeleting(null);
       setSelectedId(next[0]?.id ?? null);
       toast.show("Job deleted", { variant: "success" });
     }
@@ -640,69 +635,42 @@ function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
     const exists = jobs.some((item) => item.id === job.id);
     const next = exists ? jobs.map((item) => (item.id === job.id ? job : item)) : [...jobs, job];
     if (await saveJobs(next)) {
-      setEditingJob(null);
+      setEditing(null);
       setSelectedId(job.id);
       toast.show(exists ? "Job updated" : "Job created", { variant: "success" });
     }
   };
 
-  const newJob = () => {
-    setEditingJob(defaultJob());
+  const startNew = () => {
+    setEditing(defaultJob());
     setEditorKey((key) => key + 1);
   };
-  const editJob = (job: Job) => {
-    setEditingJob({ ...job });
+  const startEdit = (job: Job) => {
+    setEditing({ ...job });
     setEditorKey((key) => key + 1);
-    setShowConfig(false);
   };
 
-  const failing = jobs.filter((job) => {
-    const info = runtimeOf(job.id);
-    return (
-      info &&
-      ["failed", "launch_failed", "invalid_contract"].includes(info.lastStatus ?? "") &&
-      (info.consecutiveFailures > 0 || info.lastRunAt !== null)
-    );
-  }).length;
-  const summaryLine =
-    jobs.length === 0
-      ? "No jobs yet"
-      : `${jobs.length} job${jobs.length === 1 ? "" : "s"}${failing ? ` · ${failing} needing attention` : " · all healthy"}`;
-
-  const detail = selected ? (
-    <DetailPane
-      job={selected}
-      runtime={runtime}
-      runs={runs}
-      now={state?.now ?? Date.now()}
-      theme={theme}
-      styles={styles}
-      compact={layout.compact}
-      showConfig={showConfig}
-      onToggleConfig={() => setShowConfig((value) => !value)}
-      onRun={() => runNow.mutate(selected.id)}
-      runPending={runNow.isPending}
-      onToggleEnabled={() => void setEnabled(selected, !selected.enabled)}
-      onEdit={() => editJob(selected)}
-      onDelete={() => setDeletingJob(selected)}
-      onBack={() => setSelectedId(null)}
-    />
-  ) : null;
+  const attention = jobs.filter((job) => (runtimeOf(job.id)?.consecutiveFailures ?? 0) > 0).length;
+  const subtitle = `${host.label} · ${jobs.length} job${jobs.length === 1 ? "" : "s"}${
+    attention ? ` · ${attention} need attention` : ""
+  }`;
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      <View style={styles.topbar}>
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={styles.topbarTitle}>Doorman</Text>
-          <Text style={styles.topbarSub}>{summaryLine}</Text>
+    <View style={styles.screen}>
+      <View style={styles.header}>
+        <View style={styles.grow}>
+          <Text style={styles.title}>Doorman</Text>
+          <Text style={styles.subtitle} numberOfLines={1}>
+            {subtitle}
+          </Text>
         </View>
-        <Button label="＋ New job" primary onPress={newJob} styles={styles} />
+        <Button label="New job" primary onPress={startNew} styles={styles} />
       </View>
 
       <View style={styles.body}>
-        {(layout.compact && selected) ? null : (
-          <View style={styles.listPane}>
-            <ScrollView>
+        {layout.compact && selected ? null : (
+          <View style={[styles.list, layout.compact ? styles.listCompact : null]}>
+            <ScrollView contentContainerStyle={styles.listScroll}>
               {settings.status === "loading" ? (
                 <View style={styles.empty}>
                   <Text style={styles.muted}>Loading jobs…</Text>
@@ -711,24 +679,25 @@ function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
                 <View style={styles.empty}>
                   <Text style={styles.emptyTitle}>Job settings are unavailable</Text>
                   <Text style={styles.emptyText}>{settings.error}</Text>
-                  <Button label="Reset to defaults" onPress={() => void settings.reset()} styles={styles} />
+                  <Button label="Reset" onPress={() => void settings.reset()} styles={styles} />
                 </View>
               ) : jobs.length === 0 ? (
                 <View style={styles.empty}>
                   <Text style={styles.emptyTitle}>No jobs yet</Text>
                   <Text style={styles.emptyText}>
-                    Create a job that runs a script. The script decides whether an agent starts.
+                    A job runs your script on a schedule. The script answers with JSON; only when
+                    it says launch does Doorman start an agent.
                   </Text>
-                  <Button label="＋ New job" primary onPress={newJob} styles={styles} />
+                  <Button label="New job" primary onPress={startNew} styles={styles} />
                 </View>
               ) : (
                 jobs.map((job) => (
-                  <JobCard
+                  <JobRow
                     key={job.id}
                     job={job}
                     runtime={runtimeOf(job.id)}
-                    active={!layout.compact && job.id === focusId}
                     now={state?.now ?? Date.now()}
+                    active={!layout.compact && job.id === focusId}
                     theme={theme}
                     styles={styles}
                     onPress={() => setSelectedId(job.id)}
@@ -737,11 +706,11 @@ function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
               )}
             </ScrollView>
             <View style={styles.listFooter}>
-              <Pressable accessibilityRole="button" style={styles.mutedAction} onPress={() => setJsonMode("export")}>
-                <Text style={styles.muted}>Export</Text>
+              <Pressable accessibilityRole="button" onPress={() => setJsonMode("export")}>
+                <Text style={styles.link}>Export</Text>
               </Pressable>
-              <Pressable accessibilityRole="button" style={styles.mutedAction} onPress={() => setJsonMode("import")}>
-                <Text style={styles.muted}>Import</Text>
+              <Pressable accessibilityRole="button" onPress={() => setJsonMode("import")}>
+                <Text style={styles.link}>Import</Text>
               </Pressable>
             </View>
           </View>
@@ -749,7 +718,21 @@ function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
 
         {selected ? (
           <View style={styles.detailPane}>
-            {detail}
+            <Detail
+              job={selected}
+              runtime={runtime}
+              runs={runs}
+              now={state?.now ?? Date.now()}
+              theme={theme}
+              styles={styles}
+              compact={layout.compact}
+              running={runNow.isPending}
+              onRun={() => runNow.mutate(selected.id)}
+              onToggle={() => void setEnabled(selected, !selected.enabled)}
+              onEdit={() => startEdit(selected)}
+              onDelete={() => setDeleting(selected)}
+              onBack={() => setSelectedId(null)}
+            />
           </View>
         ) : layout.compact ? null : (
           <View style={styles.detailPane}>
@@ -761,36 +744,39 @@ function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
       </View>
 
       <Modal
-        title={editingJob && jobs.some((job) => job.id === editingJob.id) ? "Edit job" : "New job"}
-        open={editingJob !== null}
+        title={editing && jobs.some((job) => job.id === editing.id) ? "Edit job" : "New job"}
+        open={editing !== null}
         onOpenChange={(open) => {
-          if (!open) setEditingJob(null);
+          if (!open) setEditing(null);
         }}
       >
-        {editingJob ? (
-          <JobEditor
+        {editing ? (
+          <JobForm
             key={editorKey}
-            job={editingJob}
+            job={editing}
             theme={theme}
             styles={styles}
-            onCancel={() => setEditingJob(null)}
+            profiles={setupQuery.data?.profiles ?? []}
+            projects={setupQuery.data?.projects ?? []}
+            home={setupQuery.data?.home ?? ""}
+            setupError={setupQuery.data?.errors.join("\n") ?? null}
+            onCancel={() => setEditing(null)}
             onSave={(job) => void saveEdited(job)}
           />
         ) : null}
       </Modal>
 
       <Modal
-        title={jsonMode === "export" ? "Export jobs JSON" : "Import jobs JSON"}
+        title={jsonMode === "export" ? "Export jobs" : "Import jobs"}
         open={jsonMode !== null}
         onOpenChange={(open) => {
           if (!open) setJsonMode(null);
         }}
       >
         {jsonMode ? (
-          <JobsJsonPanel
+          <JobsJson
             mode={jsonMode}
             jobs={jobs}
-            theme={theme}
             styles={styles}
             onClose={() => setJsonMode(null)}
             onImport={async (next) => {
@@ -806,22 +792,22 @@ function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
 
       <Modal
         title="Delete job"
-        open={deletingJob !== null}
+        open={deleting !== null}
         onOpenChange={(open) => {
-          if (!open) setDeletingJob(null);
+          if (!open) setDeleting(null);
         }}
       >
-        {deletingJob ? (
-          <View style={{ padding: 20, gap: 14 }}>
-            <Text style={styles.text}>
-              Delete “{deletingJob.name}”? Run history stays on disk; the job definition is removed
-              from settings.
+        {deleting ? (
+          <Modal.Content>
+            <Text style={styles.text}>Delete “{deleting.name}”?</Text>
+            <Text style={styles.muted}>
+              The job definition is removed from settings. Run history stays on disk.
             </Text>
             <View style={styles.wrap}>
-              <Button label="Delete" primary onPress={() => void removeJob(deletingJob)} styles={styles} />
-              <Button label="Cancel" onPress={() => setDeletingJob(null)} styles={styles} />
+              <Button label="Delete" primary onPress={() => void removeJob(deleting)} styles={styles} />
+              <Button label="Cancel" onPress={() => setDeleting(null)} styles={styles} />
             </View>
-          </View>
+          </Modal.Content>
         ) : null}
       </Modal>
     </View>
@@ -829,69 +815,48 @@ function DoormanScreen({ theme, layout, params }: PluginScreenProps) {
 }
 
 /* --------------------------------------------------------------------------------------------
- * Job card
+ * List row
  * ------------------------------------------------------------------------------------------ */
 
-function JobCard({
+function JobRow({
   job,
   runtime,
-  active,
   now,
+  active,
   theme,
   styles,
   onPress,
 }: {
   job: Job;
   runtime: JobRuntime | undefined;
-  active: boolean;
   now: number;
+  active: boolean;
   theme: Theme;
   styles: Styles;
   onPress: () => void;
 }) {
-  const statuses = runtime?.recentStatuses ?? [];
-  const summary = summarize(statuses);
+  const reason = firstLine(runtime?.lastReason ?? null);
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Job ${job.name}, ${statusLook(runtime?.lastStatus ?? null, runtime?.running).label}`}
+      accessibilityLabel={`${job.name}, ${statusLook(runtime?.lastStatus ?? null, runtime?.running).label}`}
       onPress={onPress}
-      style={[styles.card, active ? styles.cardActive : null]}
+      style={[styles.jobRow, active ? styles.jobRowActive : null]}
     >
       <View style={styles.row}>
-        <Text style={styles.cardName} numberOfLines={1}>
+        <Text style={styles.jobName} numberOfLines={1}>
           {job.name}
         </Text>
-        <View style={{ flex: 1 }} />
-        {job.enabled ? null : (
-          <View style={[styles.chip, styles.chipQuiet]}>
-            <Text style={[styles.chipText, { color: theme.colors.foregroundMuted }]}>Paused</Text>
-          </View>
-        )}
-        <StatusChip status={runtime?.lastStatus ?? null} running={runtime?.running} theme={theme} styles={styles} />
+        <View style={styles.grow} />
+        {job.enabled ? null : <Text style={styles.small}>Paused</Text>}
+        <StatusPill status={runtime?.lastStatus ?? null} running={runtime?.running} theme={theme} styles={styles} />
       </View>
-      <Text style={styles.cardMeta}>
+      <Text style={styles.jobMeta} numberOfLines={1}>
         {describeSchedule(job)} · {nextText(runtime?.nextRunAt ?? null, now)}
       </Text>
-      {statuses.length ? (
-        <View style={styles.row}>
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <View style={styles.strip} accessible accessibilityLabel={`Last ${statuses.length} runs: ${summaryText(summary)}`}>
-              {statuses.map((status, index) => (
-                <View
-                  key={`${index}-${status}`}
-                  style={[styles.stripBar, { backgroundColor: stripColor(status, theme) }]}
-                />
-              ))}
-            </View>
-          </View>
-          <Text style={styles.cardMeta}>{summaryText(summary)}</Text>
-        </View>
-      ) : (
-        <Text style={styles.cardMeta}>
-          {lastText(runtime?.lastRunAt ?? null, now)}
-        </Text>
-      )}
+      <Text style={styles.jobMeta} numberOfLines={1}>
+        {reason ?? lastText(runtime?.lastRunAt ?? null, now)}
+      </Text>
     </Pressable>
   );
 }
@@ -900,7 +865,7 @@ function JobCard({
  * Detail
  * ------------------------------------------------------------------------------------------ */
 
-function DetailPane({
+function Detail({
   job,
   runtime,
   runs,
@@ -908,11 +873,9 @@ function DetailPane({
   theme,
   styles,
   compact,
-  showConfig,
-  onToggleConfig,
+  running,
   onRun,
-  runPending,
-  onToggleEnabled,
+  onToggle,
   onEdit,
   onDelete,
   onBack,
@@ -924,163 +887,95 @@ function DetailPane({
   theme: Theme;
   styles: Styles;
   compact: boolean;
-  showConfig: boolean;
-  onToggleConfig: () => void;
+  running: boolean;
   onRun: () => void;
-  runPending: boolean;
-  onToggleEnabled: () => void;
+  onToggle: () => void;
   onEdit: () => void;
   onDelete: () => void;
   onBack: () => void;
 }) {
   const statuses = runtime?.recentStatuses ?? [];
-  const lastReason = runFirstLine(runtime?.lastReason ?? null);
+  const counts = countRuns(statuses);
+  const reason = firstLine(runtime?.lastReason ?? null);
+  const duration =
+    runtime?.lastDurationMs !== null && runtime?.lastDurationMs !== undefined
+      ? formatDuration(runtime.lastDurationMs)
+      : null;
+
   return (
     <ScrollView contentContainerStyle={styles.detailScroll}>
       {compact ? (
         <Pressable accessibilityRole="button" onPress={onBack} style={styles.back}>
-          <Text style={styles.backText}>‹ Jobs</Text>
+          <Text style={styles.muted}>‹ Jobs</Text>
         </Pressable>
       ) : null}
 
-      <View style={styles.hero}>
+      <View style={{ gap: 6 }}>
         <View style={styles.row}>
-          <StatusChip status={runtime?.lastStatus ?? null} running={runtime?.running} theme={theme} styles={styles} />
-          <View style={{ flex: 1 }} />
-          <Button
-            label={runtime?.running ? "Running…" : "Run now"}
-            primary
-            disabled={runPending || Boolean(runtime?.running)}
-            onPress={onRun}
-            styles={styles}
-          />
-        </View>
-        <View style={{ gap: 2 }}>
-          <Text style={styles.heroTitle}>{job.name}</Text>
-          <Text style={styles.heroMeta}>
-            {describeSchedule(job)} · {nextText(runtime?.nextRunAt ?? null, now)}
-            {job.enabled ? "" : " · paused"}
+          <Text style={styles.title} numberOfLines={1}>
+            {job.name}
           </Text>
+          <View style={styles.grow} />
+          <StatusPill status={runtime?.lastStatus ?? null} running={runtime?.running} theme={theme} styles={styles} />
         </View>
-        <Text style={styles.heroMeta}>
-          {lastText(runtime?.lastRunAt ?? null, now)}
-          {runtime?.lastDurationMs !== null && runtime?.lastDurationMs !== undefined
-            ? ` · took ${formatDuration(runtime.lastDurationMs)}`
+        <Text style={styles.muted}>
+          {describeSchedule(job)} · {nextText(runtime?.nextRunAt ?? null, now)}
+          {job.enabled ? "" : " · paused"}
+        </Text>
+        <Text style={styles.muted}>
+          {runtime?.lastRunAt ? `${lastText(runtime.lastRunAt, now)}${duration ? ` · ${duration}` : ""}` : "Never run"}
+          {runtime && runtime.consecutiveFailures > 1
+            ? ` · ${runtime.consecutiveFailures} failures in a row`
             : ""}
         </Text>
-        {lastReason ? <Text style={styles.heroReason}>{lastReason}</Text> : null}
-        {runtime && runtime.consecutiveFailures > 0 ? (
-          <Text style={styles.dangerText}>
-            {runtime.consecutiveFailures} consecutive failure
-            {runtime.consecutiveFailures === 1 ? "" : "s"}
-          </Text>
-        ) : null}
-        <SuccessTile statuses={statuses} theme={theme} styles={styles} />
-        <StatusStrip statuses={statuses} theme={theme} styles={styles} />
+        {reason ? <Text style={styles.text}>{reason}</Text> : null}
       </View>
 
       <View style={styles.wrap}>
         <Button
-          label={job.enabled ? "Pause" : "Enable"}
-          onPress={onToggleEnabled}
+          label={runtime?.running ? "Running…" : "Run now"}
+          primary
+          disabled={running || Boolean(runtime?.running)}
+          onPress={onRun}
           styles={styles}
         />
+        <Button label={job.enabled ? "Pause" : "Enable"} onPress={onToggle} styles={styles} />
         <Button label="Edit" onPress={onEdit} styles={styles} />
-        <View style={{ flex: 1 }} />
-        <Pressable accessibilityRole="button" style={styles.mutedAction} onPress={onDelete}>
-          <Text style={styles.muted}>Delete</Text>
+        <Pressable accessibilityRole="button" onPress={onDelete} style={styles.link}>
+          <Text style={styles.danger}>Delete</Text>
         </Pressable>
       </View>
 
-      <View style={{ gap: 6 }}>
-        <Text style={styles.section}>RECENT RUNS</Text>
+      <View style={{ gap: 8 }}>
+        <View style={styles.row}>
+          <Text style={styles.section}>RECENT RUNS</Text>
+          <View style={styles.grow} />
+          <Text style={styles.small}>{statuses.length ? countsText(counts) : "none"}</Text>
+        </View>
+        <Strip statuses={statuses} theme={theme} styles={styles} />
         {runs.length === 0 ? (
-          <Text style={styles.muted}>
-            No runs yet. Press “Run now” or wait for the schedule.
-          </Text>
+          <Text style={styles.muted}>No runs yet. Press “Run now” or wait for the schedule.</Text>
         ) : (
           runs
             .slice()
             .reverse()
-            .map((run) => (
-              <RunRow
-                key={run.runId}
-                run={run}
-                now={now}
-                theme={theme}
-                styles={styles}
-              />
-            ))
+            .map((run) => <RunRow key={run.runId} run={run} now={now} theme={theme} styles={styles} />)
         )}
       </View>
 
-      <View style={styles.block}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ expanded: showConfig }}
-          onPress={onToggleConfig}
-          style={styles.accordionHead}
-        >
-          <Text style={styles.section}>CONFIGURATION</Text>
-          <Text style={styles.muted}>{showConfig ? "Hide" : "Show"}</Text>
-        </Pressable>
-        {showConfig ? (
-          <View style={{ gap: 8 }}>
-            <Text style={styles.code}>{[job.command, ...job.args].join(" ")}</Text>
-            <ConfigLine label="Working directory" value={job.cwd || "(daemon working directory)"} styles={styles} />
-            <ConfigLine label="Timeout" value={formatDuration(job.timeoutMs)} styles={styles} />
-            {job.schedule.kind === "cron" && job.timeZone ? (
-              <ConfigLine label="Time zone" value={job.timeZone} styles={styles} />
-            ) : null}
-            <ConfigLine
-              label="Launch target"
-              value={
-                job.target.kind === "new"
-                  ? `new agent · ${job.target.provider}${job.target.model ? `/${job.target.model}` : ""}`
-                  : `existing agent · ${job.target.id}`
-              }
-              styles={styles}
-            />
-            {Object.keys(job.env).length ? (
-              <View style={{ gap: 2 }}>
-                <Text style={styles.label}>Environment</Text>
-                <Text style={styles.code}>
-                  {Object.entries(job.env)
-                    .map(([key, value]) => `${key}=${value}`)
-                    .join("\n")}
-                </Text>
-              </View>
-            ) : null}
-            <Text style={styles.muted}>
-              {job.archivePrevious
-                ? "Archives the agent this job launched last time."
-                : "Does not archive previous agents."}
-            </Text>
-          </View>
+      <View style={{ gap: 2 }}>
+        <Text style={styles.section}>SETUP</Text>
+        <SettingLine label="Script" value={[job.command, ...job.args].join(" ")} styles={styles} />
+        <SettingLine label="Runs in" value={job.cwd || "daemon working directory"} styles={styles} />
+        <SettingLine label="Agent" value={targetText(job)} styles={styles} />
+        <SettingLine label="Timeout" value={formatDuration(job.timeoutMs)} styles={styles} />
+        {job.schedule.kind === "cron" && job.timeZone ? (
+          <SettingLine label="Time zone" value={job.timeZone} styles={styles} />
         ) : null}
       </View>
     </ScrollView>
   );
 }
-
-function ConfigLine({ label, value, styles }: { label: string; value: string; styles: Styles }) {
-  return (
-    <View style={styles.row}>
-      <Text style={[styles.label, { marginBottom: 0, minWidth: 110 }]}>{label}</Text>
-      <Text style={styles.code}>{value}</Text>
-    </View>
-  );
-}
-
-function runFirstLine(value: string | null): string | null {
-  if (!value) return null;
-  const line = value.split("\n")[0]?.trim() ?? "";
-  return line.length > 160 ? `${line.slice(0, 157)}…` : line || null;
-}
-
-/* --------------------------------------------------------------------------------------------
- * Run row
- * ------------------------------------------------------------------------------------------ */
 
 function RunRow({
   run,
@@ -1094,38 +989,38 @@ function RunRow({
   styles: Styles;
 }) {
   const [open, setOpen] = useState(false);
-  const duration = run.finishedAt === null ? now - run.startedAt : run.finishedAt - run.startedAt;
   const look = statusLook(run.status);
+  const duration = run.finishedAt === null ? now - run.startedAt : run.finishedAt - run.startedAt;
   return (
     <View style={styles.runRow}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${look.label} run at ${new Date(run.startedAt).toLocaleString()}`}
+        accessibilityLabel={`${look.label}, ${new Date(run.startedAt).toLocaleString()}`}
         onPress={() => setOpen((value) => !value)}
       >
-        <View style={styles.row}>
+        <View style={styles.runHead}>
           <Icon name={look.icon} size={13} color={toneColor(look.tone, theme)} />
           <Text style={styles.text}>{look.label}</Text>
-          <Text style={styles.runTime}>
+          <Text style={styles.runMeta} numberOfLines={1}>
             {new Date(run.startedAt).toLocaleTimeString()} · {formatDuration(duration)}
             {run.exitCode !== null ? ` · exit ${run.exitCode}` : ""}
             {run.trigger === "manual" ? " · manual" : ""}
           </Text>
-          <View style={{ flex: 1 }} />
-          <Text style={styles.runTime}>{open ? "less" : "more"}</Text>
+          <View style={styles.grow} />
+          <Text style={styles.runMeta}>{open ? "less" : "details"}</Text>
         </View>
         {run.reason && !open ? (
-          <Text style={styles.runReason} numberOfLines={1}>
+          <Text style={styles.runMeta} numberOfLines={1}>
             {run.reason}
           </Text>
         ) : null}
       </Pressable>
       {open ? (
-        <View style={styles.codeBlock}>
+        <View style={styles.details}>
           {run.reason ? <Text style={styles.muted}>{run.reason}</Text> : null}
           {run.error ? <Text style={styles.muted}>error: {run.error}</Text> : null}
           {run.agentId ? <Text style={styles.muted}>agent: {run.agentId}</Text> : null}
-          {run.promptTruncated ? <Text style={styles.muted}>prompt truncated to 8 KB</Text> : null}
+          {run.promptTruncated ? <Text style={styles.muted}>prompt cut to 8 KB</Text> : null}
           {run.prompt ? (
             <View style={{ gap: 2 }}>
               <Text style={styles.section}>PROMPT</Text>
@@ -1134,13 +1029,13 @@ function RunRow({
           ) : null}
           {run.stdoutTail ? (
             <View style={{ gap: 2 }}>
-              <Text style={styles.section}>STDOUT (TAIL)</Text>
+              <Text style={styles.section}>STDOUT</Text>
               <Text style={styles.code}>{run.stdoutTail}</Text>
             </View>
           ) : null}
           {run.stderrTail ? (
             <View style={{ gap: 2 }}>
-              <Text style={styles.section}>STDERR (TAIL)</Text>
+              <Text style={styles.section}>STDERR</Text>
               <Text style={styles.code}>{run.stderrTail}</Text>
             </View>
           ) : null}
@@ -1151,22 +1046,22 @@ function RunRow({
 }
 
 /* --------------------------------------------------------------------------------------------
- * Editor
+ * Form
  * ------------------------------------------------------------------------------------------ */
 
-const CRON_PRESETS: Array<{ label: string; expression: string }> = [
-  { label: "15 min", expression: "*/15 * * * *" },
-  { label: "30 min", expression: "*/30 * * * *" },
-  { label: "Hourly", expression: "0 * * * *" },
-  { label: "Every 6 h", expression: "0 */6 * * *" },
-  { label: "Daily 09:00", expression: "0 9 * * *" },
+const REPEAT_PRESETS = [
+  { label: "15 min", minutes: 15 },
+  { label: "30 min", minutes: 30 },
+  { label: "1 hour", minutes: 60 },
+  { label: "6 hours", minutes: 360 },
+  { label: "24 hours", minutes: 1_440 },
 ];
-const INTERVAL_PRESETS = [
-  { label: "15m", minutes: 15 },
-  { label: "30m", minutes: 30 },
-  { label: "1h", minutes: 60 },
-  { label: "6h", minutes: 360 },
-  { label: "24h", minutes: 1_440 },
+
+const CRON_PRESETS = [
+  { label: "Every 15 min", expression: "*/15 * * * *" },
+  { label: "Hourly", expression: "0 * * * *" },
+  { label: "Daily 09:00", expression: "0 9 * * *" },
+  { label: "Weekdays 09:00", expression: "0 9 * * 1-5" },
 ];
 
 function defaultJob(): Job {
@@ -1174,9 +1069,9 @@ function defaultJob(): Job {
     id: newJobId(),
     name: "",
     enabled: true,
-    schedule: { kind: "cron", expression: "*/30 * * * *" },
-    command: "python3",
-    args: ["examples/gate.py"],
+    schedule: { kind: "every", everyMs: 1_800_000 },
+    command: "",
+    args: [],
     cwd: "",
     env: {},
     timeoutMs: 300_000,
@@ -1184,64 +1079,6 @@ function defaultJob(): Job {
     timeZone: "",
     archivePrevious: false,
   };
-}
-
-function Field({
-  label,
-  value,
-  onChange,
-  placeholder,
-  multiline,
-  keyboardType,
-  styles,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  placeholder?: string;
-  multiline?: boolean;
-  keyboardType?: "default" | "numeric";
-  styles: Styles;
-}) {
-  return (
-    <View style={styles.field}>
-      <Text style={styles.label}>{label}</Text>
-      <TextInput
-        value={value}
-        onChangeText={onChange}
-        placeholder={placeholder}
-        placeholderTextColor={styles.muted.color}
-        multiline={multiline}
-        keyboardType={keyboardType}
-        autoCapitalize="none"
-        autoCorrect={false}
-        style={[styles.input, multiline ? styles.inputMulti : null]}
-      />
-    </View>
-  );
-}
-
-function Choice({
-  label,
-  active,
-  onPress,
-  styles,
-}: {
-  label: string;
-  active: boolean;
-  onPress: () => void;
-  styles: Styles;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ selected: active }}
-      onPress={onPress}
-      style={[styles.pill, active ? styles.pillPrimary : null]}
-    >
-      <Text style={active ? styles.pillPrimaryText : styles.pillText}>{label}</Text>
-    </Pressable>
-  );
 }
 
 function parseEnv(text: string): Record<string, string> {
@@ -1262,48 +1099,146 @@ function envText(env: Record<string, string>): string {
     .join("\n");
 }
 
-function JobEditor({
+type FormView = "form" | "script" | "project" | "profile";
+
+function JobForm({
   job,
   theme,
   styles,
+  profiles,
+  projects,
+  home,
+  setupError,
   onCancel,
   onSave,
 }: {
   job: Job;
   theme: Theme;
   styles: Styles;
+  profiles: ProfileSummary[];
+  projects: ProjectSummary[];
+  home: string;
+  setupError: string | null;
   onCancel: () => void;
   onSave: (job: Job) => void;
 }) {
+  const browseRpc = useRpc(BrowseRpc);
   const [draft, setDraft] = useState<Job>(job);
   const [argsText, setArgsText] = useState(job.args.join("\n"));
-  const [envTextValue, setEnvTextValue] = useState(envText(job.env));
-  const [everyMinutes, setEveryMinutes] = useState(
-    job.schedule.kind === "every" ? formatEveryInput(job.schedule.everyMs) : "30",
+  const [envValue, setEnvValue] = useState(envText(job.env));
+  const [repeatText, setRepeatText] = useState(
+    job.schedule.kind === "every" ? String(Math.round(job.schedule.everyMs / 60_000)) : "30",
   );
   const [advanced, setAdvanced] = useState(
-    Boolean(job.cwd || Object.keys(job.env).length || job.timeZone || job.target.kind === "agent"),
+    Boolean(job.cwd || Object.keys(job.env).length || job.timeZone),
   );
+  const [view, setView] = useState<FormView>("form");
   const [error, setError] = useState<string | null>(null);
+  const [browse, setBrowse] = useState<BrowseResult | null>(null);
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [pathText, setPathText] = useState(job.cwd || home);
+  const [onlyScripts, setOnlyScripts] = useState(true);
 
   const patch = (value: Partial<Job>) => setDraft((current) => ({ ...current, ...value }));
-  const patchTarget = (value: Partial<JobTarget>) =>
-    setDraft((current) => ({
-      ...current,
-      target: { ...current.target, ...value } as JobTarget,
-    }));
+
+  const openScriptPicker = async () => {
+    setView("script");
+    setPathText(draft.cwd || home);
+    setBrowseLoading(true);
+    try {
+      setBrowse(await browseRpc({ path: draft.cwd || home }));
+    } catch (browseError) {
+      setBrowse({
+        path: draft.cwd || home,
+        parent: null,
+        entries: [],
+        error: browseError instanceof Error ? browseError.message : String(browseError),
+      });
+    } finally {
+      setBrowseLoading(false);
+    }
+  };
+
+  const loadPath = async (path: string) => {
+    setPathText(path);
+    setBrowseLoading(true);
+    try {
+      setBrowse(await browseRpc({ path }));
+    } catch (browseError) {
+      setBrowse({
+        path,
+        parent: null,
+        entries: [],
+        error: browseError instanceof Error ? browseError.message : String(browseError),
+      });
+    } finally {
+      setBrowseLoading(false);
+    }
+  };
+
+  const chooseScript = (path: string) => {
+    const interpreter = interpreterFor(path);
+    if (interpreter) {
+      patch({ command: interpreter, args: [path] });
+      setArgsText(path);
+    } else {
+      patch({ command: path, args: [] });
+      setArgsText("");
+    }
+    setView("form");
+  };
+
+  const selectedProfileId = draft.target.kind === "new" ? draft.target.profileId : undefined;
+  const currentProfile = selectedProfileId
+    ? profiles.find((profile) => profile.id === selectedProfileId) ?? null
+    : null;
+  const currentProject = projects.find((project) => project.path === draft.cwd) ?? null;
+
+  const chooseProject = (project: ProjectSummary) => {
+    patch({ cwd: project.path });
+    setPathText(project.path);
+    setView("form");
+  };
+
+  const chooseProfile = (profile: ProfileSummary | null) => {
+    if (draft.target.kind !== "new") return;
+    setDraft((current) => {
+      if (current.target.kind !== "new") return current;
+      return {
+        ...current,
+        target: profile
+          ? { ...current.target, profileId: profile.id, profileName: profile.name }
+          : { ...current.target, profileId: undefined, profileName: undefined },
+      };
+    });
+    setView("form");
+  };
+
+  const patchTarget = (
+    value: Partial<Extract<JobTarget, { kind: "new" }>>,
+  ) => {
+    if (draft.target.kind !== "new") return;
+    setDraft((current) =>
+      current.target.kind === "new"
+        ? { ...current, target: { ...current.target, ...value, kind: "new" } }
+        : current,
+    );
+  };
+
+  const patchAgentId = (id: string) => {
+    setDraft((current) =>
+      current.target.kind === "agent"
+        ? { ...current, target: { kind: "agent", id } }
+        : current,
+    );
+  };
 
   const submit = () => {
-    const args = argsText
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean);
-    const env = parseEnv(envTextValue);
     let schedule: Job["schedule"];
     if (draft.schedule.kind === "every") {
-      const minutes = Number(everyMinutes);
+      const minutes = Number(repeatText);
       if (!Number.isFinite(minutes) || minutes <= 0) {
-        setError("The interval must be a positive number of minutes");
+        setError("Repeat needs a positive number of minutes");
         return;
       }
       schedule = { kind: "every", everyMs: Math.max(1_000, Math.round(minutes * 60_000)) };
@@ -1311,38 +1246,49 @@ function JobEditor({
       const expression = draft.schedule.expression.trim();
       const fields = expression.split(/\s+/u);
       if (fields.length !== 5 || !/^[0-9*/,\-\s]+$/u.test(expression)) {
-        setError("Cron needs 5 fields using numbers, * , / , - and comma");
+        setError("Cron needs 5 fields: minute hour day month weekday");
         return;
       }
       schedule = { kind: "cron", expression };
     }
-    const next: Job = {
-      ...draft,
-      args,
-      env,
-      schedule,
-      name: draft.name.trim() || "Untitled job",
-      command: draft.command.trim(),
-      cwd: draft.cwd.trim(),
-      timeZone: draft.timeZone.trim(),
-    };
-    if (!next.command) {
-      setError("Command is required");
-      return;
-    }
-    if (next.target.kind === "new") {
-      if (!next.target.provider.trim()) {
-        setError("Provider is required for a new agent");
+
+    const args = argsText
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    let target: JobTarget = draft.target;
+    if (target.kind === "agent") {
+      if (!target.id.trim()) {
+        setError("Enter the id of the agent to message");
         return;
       }
-      next.target = {
-        kind: "new",
-        provider: next.target.provider.trim(),
-        model: next.target.model?.trim() || undefined,
-        cwd: next.target.cwd?.trim() || undefined,
+      target = { kind: "agent", id: target.id.trim() };
+    } else {
+      if (!target.profileId && !target.provider.trim()) {
+        setError("Choose a Paseo profile or enter a provider");
+        return;
+      }
+      target = {
+        ...target,
+        provider: target.provider.trim(),
+        model: target.model?.trim() || undefined,
+        cwd: target.cwd?.trim() || undefined,
       };
-    } else if (!next.target.id.trim()) {
-      setError("Agent id is required");
+    }
+
+    const next: Job = {
+      ...draft,
+      name: draft.name.trim() || "Untitled job",
+      command: draft.command.trim(),
+      args,
+      env: parseEnv(envValue),
+      cwd: draft.cwd.trim(),
+      timeZone: draft.timeZone.trim(),
+      schedule,
+      target,
+    };
+    if (!next.command) {
+      setError("Choose a script or enter a command");
       return;
     }
     const parsed = JobSchema.safeParse(next);
@@ -1354,12 +1300,163 @@ function JobEditor({
     onSave(parsed.data);
   };
 
-  const cronActive = draft.schedule.kind === "cron" ? draft.schedule.expression : null;
-  const intervalActive =
-    draft.schedule.kind === "every" ? Math.round(draft.schedule.everyMs / 60_000) : null;
+  if (view === "script") {
+    const entries = (browse?.entries ?? []).filter((entry) => {
+      if (entry.kind === "dir") return true;
+      if (!onlyScripts) return true;
+      return hasScriptExtension(entry.name) || entry.executable;
+    });
+    return (
+      <Modal.Content>
+        <View style={styles.row}>
+          <Pressable accessibilityRole="button" onPress={() => setView("form")} style={styles.back}>
+            <Text style={styles.muted}>‹ Back</Text>
+          </Pressable>
+          <View style={styles.grow} />
+          <Choice label="Scripts only" active={onlyScripts} onPress={() => setOnlyScripts(true)} styles={styles} />
+          <Choice label="All files" active={!onlyScripts} onPress={() => setOnlyScripts(false)} styles={styles} />
+        </View>
+        <Text style={styles.muted}>{browse?.path ?? pathText}</Text>
+        <View style={styles.row}>
+          <TextInput
+            value={pathText}
+            onChangeText={setPathText}
+            onSubmitEditing={() => void loadPath(pathText)}
+            autoCapitalize="none"
+            autoCorrect={false}
+            placeholder="/path/to/script"
+            placeholderTextColor={styles.muted.color}
+            style={[styles.input, styles.grow]}
+          />
+          <Button label="Open" onPress={() => void loadPath(pathText)} styles={styles} />
+        </View>
+        {browse?.parent ? (
+          <Pressable accessibilityRole="button" onPress={() => void loadPath(browse.parent!)}>
+            <Text style={styles.muted}>↑ {browse.parent}</Text>
+          </Pressable>
+        ) : null}
+        {browseLoading ? <Text style={styles.muted}>Loading…</Text> : null}
+        {browse?.error ? <Text style={styles.danger}>{browse.error}</Text> : null}
+        <View>
+          {entries.map((entry) => (
+            <Pressable
+              key={entry.path}
+              accessibilityRole="button"
+              onPress={() => {
+                if (entry.kind === "dir") void loadPath(entry.path);
+                else chooseScript(entry.path);
+              }}
+              style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}
+            >
+              <View style={styles.row}>
+                <Icon
+                  name={entry.kind === "dir" ? "Folder" : "FileCode"}
+                  size={14}
+                  color={entry.kind === "dir" ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+                <Text style={styles.text} numberOfLines={1}>
+                  {entry.name}
+                </Text>
+                <View style={styles.grow} />
+                {entry.kind === "file" ? (
+                  <Text style={styles.small}>{entry.executable ? "executable" : ""}</Text>
+                ) : null}
+              </View>
+            </Pressable>
+          ))}
+        </View>
+        <Text style={styles.small}>
+          Choosing a .py, .sh, .js or .rb file sets the matching interpreter for you.
+        </Text>
+      </Modal.Content>
+    );
+  }
 
+  if (view === "project") {
+    return (
+      <Modal.Content>
+        <Pressable accessibilityRole="button" onPress={() => setView("form")} style={styles.back}>
+          <Text style={styles.muted}>‹ Back</Text>
+        </Pressable>
+        <Text style={styles.section}>RUN IN PROJECT</Text>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            patch({ cwd: "" });
+            setView("form");
+          }}
+          style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}
+        >
+          <Text style={styles.text}>Daemon directory</Text>
+          <Text style={styles.small}>Use the daemon's working directory</Text>
+        </Pressable>
+        {projects.map((project) => (
+          <Pressable
+            key={project.id}
+            accessibilityRole="button"
+            onPress={() => chooseProject(project)}
+            style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}
+          >
+            <View style={styles.row}>
+              <Icon name="FolderGit2" size={14} color={theme.colors.foregroundMuted} />
+              <Text style={styles.text}>{project.name}</Text>
+              <View style={styles.grow} />
+              {project.path === draft.cwd ? <Text style={styles.small}>selected</Text> : null}
+            </View>
+            <Text style={styles.small}>{project.path}</Text>
+          </Pressable>
+        ))}
+        {projects.length === 0 ? <Text style={styles.muted}>No projects on this host.</Text> : null}
+      </Modal.Content>
+    );
+  }
+
+  if (view === "profile") {
+    return (
+      <Modal.Content>
+        <Pressable accessibilityRole="button" onPress={() => setView("form")} style={styles.back}>
+          <Text style={styles.muted}>‹ Back</Text>
+        </Pressable>
+        <Text style={styles.section}>AGENT PROFILE</Text>
+        {profiles.map((profile) => (
+          <Pressable
+            key={profile.id}
+            accessibilityRole="button"
+            onPress={() => chooseProfile(profile)}
+            style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}
+          >
+            <View style={styles.row}>
+              <Text style={styles.text}>{profile.name}</Text>
+              <View style={styles.grow} />
+              {profile.id === currentProfile?.id ? <Text style={styles.small}>selected</Text> : null}
+            </View>
+            <Text style={styles.small}>
+              {profile.provider}
+              {profile.model ? `/${profile.model}` : ""}
+            </Text>
+          </Pressable>
+        ))}
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => chooseProfile(null)}
+          style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}
+        >
+          <Text style={styles.text}>Custom provider</Text>
+          <Text style={styles.small}>Type a provider or provider/model yourself</Text>
+        </Pressable>
+        {profiles.length === 0 ? (
+          <Text style={styles.muted}>
+            No saved agent profiles on this host. Create one in Paseo's settings, or use a custom
+            provider.
+          </Text>
+        ) : null}
+      </Modal.Content>
+    );
+  }
+
+  const repeatActive = draft.schedule.kind === "every";
   return (
-    <ScrollView contentContainerStyle={{ padding: 20, gap: 18 }}>
+    <Modal.Content>
       <Field
         label="Name"
         value={draft.name}
@@ -1368,89 +1465,86 @@ function JobEditor({
         styles={styles}
       />
 
-      <View style={{ gap: 8 }}>
-        <Text style={styles.section}>SCRIPT</Text>
-        <Field
-          label="Command (no shell)"
-          value={draft.command}
-          onChange={(command) => patch({ command })}
-          placeholder="python3"
-          styles={styles}
-        />
+      <View style={styles.field}>
+        <Text style={styles.label}>Project</Text>
+        <Pressable accessibilityRole="button" onPress={() => setView("project")} style={styles.pickerRow}>
+          <Icon name="FolderGit2" size={14} color={theme.colors.foregroundMuted} />
+          <View style={styles.grow}>
+            <Text style={styles.text} numberOfLines={1}>
+              {currentProject?.name ?? "Daemon directory"}
+            </Text>
+            <Text style={styles.small} numberOfLines={1}>
+              {draft.cwd || "the daemon's working directory"}
+            </Text>
+          </View>
+          <Text style={styles.small}>Change</Text>
+        </Pressable>
+      </View>
+
+      <View style={styles.field}>
+        <Text style={styles.label}>Script</Text>
+        <View style={styles.row}>
+          <TextInput
+            value={draft.command}
+            onChangeText={(command) => patch({ command })}
+            placeholder="/path/to/gate.py or python3"
+            placeholderTextColor={styles.muted.color}
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={[styles.input, styles.grow]}
+          />
+          <Button label="Browse" onPress={() => void openScriptPicker()} styles={styles} />
+        </View>
         <Field
           label="Arguments · one per line"
           value={argsText}
           onChange={setArgsText}
-          placeholder="examples/gate.py"
+          placeholder="--flag"
           multiline
           styles={styles}
         />
+        <Text style={styles.small}>
+          The script must print JSON like {'{"launch": true, "prompt": "do the work"}'} to start an agent.
+        </Text>
       </View>
 
-      <View style={{ gap: 8 }}>
-        <Text style={styles.section}>SCHEDULE</Text>
+      <View style={styles.field}>
+        <Text style={styles.label}>Schedule</Text>
         <View style={styles.wrap}>
           <Choice
-            label="Cron"
-            active={draft.schedule.kind === "cron"}
+            label="Repeat"
+            active={repeatActive}
+            onPress={() => patch({ schedule: { kind: "every", everyMs: 1_800_000 } })}
             styles={styles}
-            onPress={() =>
-              patch({
-                schedule: { kind: "cron", expression: cronActive ?? "*/30 * * * *" },
-              })
-            }
           />
           <Choice
-            label="Fixed interval"
-            active={draft.schedule.kind === "every"}
+            label="Cron"
+            active={!repeatActive}
+            onPress={() => patch({ schedule: { kind: "cron", expression: "0 9 * * *" } })}
             styles={styles}
-            onPress={() => patch({ schedule: { kind: "every", everyMs: 1_800_000 } })}
           />
         </View>
-        {draft.schedule.kind === "cron" ? (
+        {repeatActive ? (
           <>
             <View style={styles.wrap}>
-              {CRON_PRESETS.map((preset) => (
-                <Choice
-                  key={preset.expression}
-                  label={preset.label}
-                  active={cronActive === preset.expression}
-                  styles={styles}
-                  onPress={() => patch({ schedule: { kind: "cron", expression: preset.expression } })}
-                />
-              ))}
-            </View>
-            <Field
-              label="Cron expression · minute hour day month weekday"
-              value={draft.schedule.expression}
-              onChange={(expression) => patch({ schedule: { kind: "cron", expression } })}
-              placeholder="*/30 8-21 * * *"
-              styles={styles}
-            />
-          </>
-        ) : (
-          <>
-            <View style={styles.wrap}>
-              {INTERVAL_PRESETS.map((preset) => (
+              {REPEAT_PRESETS.map((preset) => (
                 <Choice
                   key={preset.minutes}
                   label={preset.label}
-                  active={intervalActive === preset.minutes}
-                  styles={styles}
+                  active={Number(repeatText) === preset.minutes}
                   onPress={() => {
-                    setEveryMinutes(String(preset.minutes));
-                    patch({
-                      schedule: { kind: "every", everyMs: preset.minutes * 60_000 },
-                    });
+                    setRepeatText(String(preset.minutes));
+                    patch({ schedule: { kind: "every", everyMs: preset.minutes * 60_000 } });
                   }}
+                  styles={styles}
                 />
               ))}
             </View>
             <Field
-              label="Minutes between runs"
-              value={everyMinutes}
+              label="Every N minutes"
+              value={repeatText}
               onChange={(value) => {
-                setEveryMinutes(value);
+                setRepeatText(value);
                 const minutes = Number(value);
                 if (Number.isFinite(minutes) && minutes > 0) {
                   patch({ schedule: { kind: "every", everyMs: Math.round(minutes * 60_000) } });
@@ -1460,76 +1554,115 @@ function JobEditor({
               styles={styles}
             />
           </>
+        ) : (
+          <>
+            <View style={styles.wrap}>
+              {CRON_PRESETS.map((preset) => (
+                <Choice
+                  key={preset.expression}
+                  label={preset.label}
+                  active={draft.schedule.kind === "cron" && draft.schedule.expression === preset.expression}
+                  onPress={() => patch({ schedule: { kind: "cron", expression: preset.expression } })}
+                  styles={styles}
+                />
+              ))}
+            </View>
+            <Field
+              label="Cron expression"
+              value={draft.schedule.kind === "cron" ? draft.schedule.expression : "0 9 * * *"}
+              onChange={(expression) => patch({ schedule: { kind: "cron", expression } })}
+              placeholder="0 9 * * *"
+              styles={styles}
+            />
+            <Text style={styles.small}>minute hour day month weekday · local time</Text>
+          </>
         )}
       </View>
 
-      <View style={{ gap: 8 }}>
-        <Text style={styles.section}>WHEN THE SCRIPT SAYS GO</Text>
-        <Text style={styles.muted}>
-          The script prints a small JSON object. Only “launch: true” starts an agent.
-        </Text>
+      <View style={styles.field}>
+        <Text style={styles.label}>Agent</Text>
         <View style={styles.wrap}>
           <Choice
             label="New agent"
             active={draft.target.kind === "new"}
+            onPress={() => patch({ target: { kind: "new", provider: "pi" } })}
             styles={styles}
-            onPress={() => patchTarget({ kind: "new", provider: "pi" } as JobTarget)}
           />
           <Choice
             label="Existing agent"
             active={draft.target.kind === "agent"}
+            onPress={() => patch({ target: { kind: "agent", id: "" } })}
             styles={styles}
-            onPress={() => patchTarget({ kind: "agent", id: "" } as JobTarget)}
           />
         </View>
         {draft.target.kind === "new" ? (
-          <Field
-            label="Provider (or provider/model)"
-            value={draft.target.provider}
-            onChange={(provider) => patchTarget({ provider })}
-            placeholder="pi"
-            styles={styles}
-          />
+          <>
+            <Pressable accessibilityRole="button" onPress={() => setView("profile")} style={styles.pickerRow}>
+              <Icon name="UserRound" size={14} color={theme.colors.foregroundMuted} />
+              <View style={styles.grow}>
+                <Text style={styles.text} numberOfLines={1}>
+                  {currentProfile?.name ?? (draft.target.profileId ? draft.target.profileId : "Custom provider")}
+                </Text>
+                <Text style={styles.small} numberOfLines={1}>
+                  {currentProfile
+                    ? `${currentProfile.provider}${currentProfile.model ? `/${currentProfile.model}` : ""}`
+                    : "Use a saved Paseo profile, or type a provider"}
+                </Text>
+              </View>
+              <Text style={styles.small}>Change</Text>
+            </Pressable>
+            {!draft.target.profileId ? (
+              <Field
+                label="Provider or provider/model"
+                value={draft.target.provider}
+                onChange={(provider) => patchTarget({ provider })}
+                placeholder="pi"
+                styles={styles}
+              />
+            ) : null}
+          </>
         ) : (
           <Field
             label="Agent id"
             value={draft.target.id}
-            onChange={(id) => patchTarget({ id })}
+            onChange={patchAgentId}
             placeholder="agent id"
             styles={styles}
           />
         )}
+        <Text style={styles.small}>The script supplies the prompt; the agent runs it.</Text>
       </View>
 
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: advanced }}
         onPress={() => setAdvanced((value) => !value)}
-        style={styles.accordionHead}
+        style={styles.row}
       >
         <Text style={styles.section}>ADVANCED</Text>
-        <Text style={styles.muted}>{advanced ? "Hide" : "Show"}</Text>
+        <View style={styles.grow} />
+        <Text style={styles.small}>{advanced ? "Hide" : "Show"}</Text>
       </Pressable>
 
       {advanced ? (
         <View style={{ gap: 12 }}>
           <Field
-            label="Working directory · supports ${VAR}"
+            label="Working directory · ${VAR} allowed"
             value={draft.cwd}
             onChange={(cwd) => patch({ cwd })}
-            placeholder="defaults to the daemon's directory"
+            placeholder="empty = daemon working directory"
             styles={styles}
           />
           <Field
             label="Environment · KEY=VALUE per line"
-            value={envTextValue}
-            onChange={setEnvTextValue}
+            value={envValue}
+            onChange={setEnvValue}
             placeholder="DOORMAN_DEMO_TRIGGER=/tmp/doorman-trigger"
             multiline
             styles={styles}
           />
           <Field
-            label="Timeout · seconds"
+            label="Timeout in seconds"
             value={String(Math.round(draft.timeoutMs / 1_000))}
             onChange={(value) => {
               const seconds = Number(value);
@@ -1549,39 +1682,40 @@ function JobEditor({
               styles={styles}
             />
           ) : null}
+          {draft.target.kind === "new" && !draft.target.profileId ? (
+            <Field
+              label="Model · optional"
+              value={draft.target.model ?? ""}
+              onChange={(model) => patchTarget({ model })}
+              placeholder="first listed model when empty"
+              styles={styles}
+            />
+          ) : null}
           {draft.target.kind === "new" ? (
-            <>
-              <Field
-                label="Model · optional"
-                value={draft.target.model ?? ""}
-                onChange={(model) => patchTarget({ model })}
-                placeholder="first listed model when empty"
-                styles={styles}
-              />
-              <Field
-                label="Agent working directory · optional"
-                value={draft.target.cwd ?? ""}
-                onChange={(cwd) => patchTarget({ cwd })}
-                placeholder="defaults to the job's directory"
-                styles={styles}
-              />
-            </>
+            <Field
+              label="Agent working directory · optional"
+              value={draft.target.cwd ?? ""}
+              onChange={(cwd) => patchTarget({ cwd })}
+              placeholder="defaults to the job's directory"
+              styles={styles}
+            />
           ) : null}
           <Choice
             label={draft.archivePrevious ? "Archive previous agent: on" : "Archive previous agent: off"}
             active={draft.archivePrevious}
-            styles={styles}
             onPress={() => patch({ archivePrevious: !draft.archivePrevious })}
+            styles={styles}
           />
         </View>
       ) : null}
 
-      {error ? <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>{error}</Text> : null}
+      {setupError ? <Text style={styles.small}>{setupError}</Text> : null}
+      {error ? <Text style={styles.danger}>{error}</Text> : null}
       <View style={styles.wrap}>
-        <Button label="Save job" primary onPress={submit} styles={styles} />
+        <Button label="Save" primary onPress={submit} styles={styles} />
         <Button label="Cancel" onPress={onCancel} styles={styles} />
       </View>
-    </ScrollView>
+    </Modal.Content>
   );
 }
 
@@ -1589,17 +1723,15 @@ function JobEditor({
  * Export / import
  * ------------------------------------------------------------------------------------------ */
 
-function JobsJsonPanel({
+function JobsJson({
   mode,
   jobs,
-  theme,
   styles,
   onClose,
   onImport,
 }: {
   mode: "export" | "import";
   jobs: Job[];
-  theme: Theme;
   styles: Styles;
   onClose: () => void;
   onImport: (jobs: Job[]) => Promise<void>;
@@ -1624,17 +1756,16 @@ function JobsJsonPanel({
       setError(validated.error.issues.map((issue) => issue.message).join("; "));
       return;
     }
-    const value = (validated.data as { jobs: Job[] }).jobs;
     setError(null);
-    await onImport(value);
+    await onImport((validated.data as { jobs: Job[] }).jobs);
   };
 
   return (
-    <ScrollView contentContainerStyle={{ padding: 20, gap: 12 }}>
+    <Modal.Content>
       <Text style={styles.muted}>
         {mode === "export"
-          ? "Copy this JSON. ${VAR} placeholders stay literal so jobs move between machines."
-          : "Paste a jobs document. Fields you leave out use their defaults."}
+          ? "Copy this JSON. ${VAR} placeholders stay literal, so jobs can move between hosts."
+          : "Paste a jobs document. Missing fields use their defaults."}
       </Text>
       <TextInput
         value={text}
@@ -1645,7 +1776,7 @@ function JobsJsonPanel({
         autoCorrect={false}
         style={[styles.input, styles.inputMulti, { minHeight: 220, fontFamily: MONO, fontSize: 11 }]}
       />
-      {error ? <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>{error}</Text> : null}
+      {error ? <Text style={styles.danger}>{error}</Text> : null}
       <View style={styles.wrap}>
         {mode === "import" ? (
           <Button label="Import" primary onPress={() => void importJobs()} styles={styles} />
@@ -1665,7 +1796,7 @@ function JobsJsonPanel({
         )}
         <Button label="Close" onPress={onClose} styles={styles} />
       </View>
-    </ScrollView>
+    </Modal.Content>
   );
 }
 

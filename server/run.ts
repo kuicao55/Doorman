@@ -1,7 +1,8 @@
 import type { ChildProcess } from "node:child_process";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoAgentConfig, PaseoApi } from "@getpaseo/client";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { JobTargetSchema, type Job, type JobTarget, type RunStatus } from "../shared/contracts";
+import { agentConfigFromProfile, findProfile } from "./agent-config";
 
 /**
  * Running a job: the command, the contract it answers with, and the agent it may start.
@@ -260,8 +261,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
 /**
  * Creates or messages the agent named by the contract.
  *
- * A bare provider has to become `provider/model` before `paseo.agents.create` accepts it, so
- * this resolves the provider's first listed model unless the job names one.
+ * A new agent starts from a saved Paseo profile when one is selected, so the job reuses the
+ * provider, model, mode and options the user configured in Paseo. A bare provider still has to
+ * become `provider/model` before `paseo.agents.create` accepts it.
  */
 async function launchAgent(
   paseo: PaseoApi,
@@ -277,33 +279,51 @@ async function launchAgent(
     return target.id;
   }
 
-  const provider = target.provider.trim();
-  let selection = provider;
-  if (!provider.includes("/")) {
-    const model = target.model?.trim();
+  const agentCwd = expandTemplate(target.cwd ?? "", process.env) || cwd || process.cwd();
+  let config: PaseoAgentConfig;
+
+  if (target.profileId) {
+    const configResult = await paseo.config.get();
+    const profile = findProfile(configResult.config.agentProfiles, target.profileId);
+    if (!profile) {
+      throw new Error(
+        `Paseo profile ${target.profileName ? `"${target.profileName}"` : target.profileId} was not found on this host. Pick another profile.`,
+      );
+    }
+    config = agentConfigFromProfile(profile);
+    if (!config.provider) throw new Error("The selected Paseo profile has no provider");
+  } else {
+    const provider = target.provider.trim();
+    if (!provider) {
+      throw new Error("No Paseo profile or provider is set for this job");
+    }
+    config = { provider };
+  }
+
+  if (!config.provider.includes("/")) {
+    const model = target.profileId ? undefined : target.model?.trim();
     if (model) {
-      selection = `${provider}/${model}`;
+      config.provider = `${config.provider}/${model}`;
     } else {
       const listed = await withTimeout(
-        paseo.providers.listModels(provider as never, { cwd }),
+        paseo.providers.listModels(config.provider as never, { cwd: agentCwd }),
         15_000,
-        `Listing models for "${provider}" timed out`,
+        `Listing models for "${config.provider}" timed out`,
       );
       const models = (listed as { models?: Array<Record<string, unknown>> }).models ?? [];
       const choice = models.find((item) => item.isDefault === true) ?? models[0];
       const modelId = typeof choice?.id === "string" ? choice.id : null;
       if (!modelId) {
         throw new Error(
-          `Could not resolve a default model for provider "${provider}". Set an explicit model.`,
+          `Could not resolve a default model for provider "${config.provider}". Set an explicit model.`,
         );
       }
-      selection = `${provider}/${modelId}`;
+      config.provider = `${config.provider}/${modelId}`;
     }
   }
 
-  const agentCwd = expandTemplate(target.cwd ?? "", process.env) || cwd || process.cwd();
   const handle = await paseo.agents.create({
-    config: { provider: selection },
+    config,
     cwd: agentCwd,
     prompt,
     title: title ?? job.name,

@@ -1,13 +1,17 @@
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { browseDirectory } from "./server/browse";
 import { executeJob, terminateRunningChildren, type ExecuteResult } from "./server/run";
 import { StateStore } from "./server/state";
 import { nextCronTime, nextEveryTime } from "./server/cron";
 import {
+  BrowseRpc,
   ClearBadgeRpc,
   JobsSettings,
   RunNowRpc,
+  SetupRpc,
   StateRpc,
   type Job,
   type RunRecord,
@@ -338,6 +342,52 @@ export default function contribute(server: PluginServerContext) {
       ? { started: true, runId: outcome.runId }
       : { started: false, reason: outcome.reason };
   });
+
+  server.handle(SetupRpc, async (_input, { paseo }) => {
+    capture(paseo);
+    const errors: string[] = [];
+    let profiles: Awaited<ReturnType<typeof readProfiles>> = [];
+    let projects: Awaited<ReturnType<typeof readProjects>> = [];
+
+    async function readProfiles() {
+      const result = await paseo.config.get();
+      return (result.config.agentProfiles ?? []).map((profile) => ({
+        id: profile.id,
+        name: profile.name,
+        provider: profile.provider,
+        model: profile.model ?? null,
+      }));
+    }
+    async function readProjects() {
+      const result = await paseo.projects.list();
+      return result.projects.map((project) => ({
+        id: project.projectId,
+        name: project.projectCustomName || project.projectDisplayName,
+        path: project.projectRootPath,
+      }));
+    }
+
+    try {
+      profiles = await readProfiles();
+    } catch (error) {
+      errors.push(
+        `Could not read Paseo profiles: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    try {
+      projects = await readProjects();
+    } catch (error) {
+      errors.push(
+        `Could not read Paseo projects: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    profiles.sort((a, b) => a.name.localeCompare(b.name));
+    projects.sort((a, b) => a.name.localeCompare(b.name));
+    return { profiles, projects, home: homedir(), errors };
+  });
+
+  server.handle(BrowseRpc, async ({ path }) => browseDirectory(path));
 
   server.handle(ClearBadgeRpc, async () => {
     await loaded;
