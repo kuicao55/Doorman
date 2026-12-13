@@ -1,0 +1,16 @@
+{
+  "id": "doorman",
+  "description": "Run a script on a schedule. Start an agent only when the script says go.",
+  "requirements": {
+    "paseo": ">=0.20.0"
+  },
+  "build": [
+    ["npm", "ci", "--omit=dev"]
+  ],
+  "translations": {
+    "zh-CN": {
+      "name": "门房",
+      "description": "定时跑脚本，脚本给绿灯才叫 agent。"
+    }
+  }
+}

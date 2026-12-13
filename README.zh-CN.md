@@ -1,0 +1,108 @@
+# 门房 · Doorman
+
+定时跑脚本，脚本给绿灯才叫 agent。
+
+大多数定时任务到点就唤醒一个 AI 会话，哪怕根本没有活。Doorman 把「便宜的问题」和「贵的动作」分开：脚本用一个很小的 JSON 回答「现在有没有活」，只有 `launch: true` 才起 agent。没活的运行只是一个短命进程。
+
+## 工作方式
+
+- 定时器跑在 daemon 里的插件进程中，和 Paseo 内置 schedules 同一套生命周期：30 秒 tick 一次，daemon 活着才跑。
+- 每次到点先原子地推进 `nextRunAt`，再开始运行，所以两轮 tick 不会撞上同一次。
+- job 定义放在插件 settings（host scope），同一个 daemon 的所有客户端共享。运行态放在
+  `$PASEO_HOME/plugin-data/doorman/`：
+  - `state.json` — 下次/上次运行时间、连续失败数、上次起的 agent。
+  - `runs.jsonl` — 一行一次运行，最多保留最近 200 次（1 MB 轮转）。
+- daemon 启动时，已过期的游标只补跑一次；停机时还在运行的那次记为 `failed`，原因写
+  “Daemon restarted before the run completed”。
+
+## 安装
+
+```sh
+paseo plugin install /path/to/Doorman
+paseo plugin ls doorman
+paseo plugin logs doorman
+```
+
+改完源码后先 `npm run typecheck && npm test`，再 `paseo plugin reload doorman`。
+
+侧栏打开 Doorman 界面，或在 Command Center 里搜 “Doorman”。
+
+## 脚本契约
+
+一条 job 就是一条命令加参数，**不经过 shell**。命令和 Doorman 的唯一接口是退出码加 stdout 上的一个 JSON：
+
+```json
+{
+  "launch": true,
+  "prompt": "要推给 agent 的内容",
+  "title": "可选的 agent 标题",
+  "reason": "给人看的一句话",
+  "target": { "kind": "new", "provider": "pi", "cwd": "/abs/path" }
+}
+```
+
+只有 `launch`、`prompt`、`reason` 是必懂的。`title` 和 `target` 只覆盖这一轮的 job 默认值。
+
+| 脚本情形                                      | 运行状态           | 起 agent？                    |
+| --------------------------------------------- | ------------------ | ----------------------------- |
+| 退出码非 0                                    | `failed`           | 否                            |
+| 退出码 0，stdout 不是 JSON 或缺 `launch`      | `invalid_contract` | 否                            |
+| `launch: false`                               | `quiet`            | 否                            |
+| `launch: true` 但 `prompt` 为空或缺            | `invalid_contract` | 否                            |
+| `launch: true`                                | `launched`         | 起新 agent，或给已有 agent 排队 |
+| `launch: true`，但起 agent 失败                | `launch_failed`    | 否                            |
+
+默认一律不起 agent。原始 stdout 永远不会被自动当成 prompt。
+
+起 agent 失败后，**下一次**运行会给脚本环境加 `DOORMAN_LAST_LAUNCH_FAILED=1`。脚本如果在这之前就把那批数据删掉/标记已处理，必须检查这个变量，否则这批活就丢了。
+
+Doorman 还会把 `DOORMAN_JOB_ID` 和 `DOORMAN_JOB_NAME` 传给脚本。
+
+### 跑一下示例
+
+```sh
+rm -f /tmp/doorman-demo-trigger
+python3 examples/gate.py /tmp/doorman-demo-trigger     # quiet
+echo "总结一下最新 release notes" > /tmp/doorman-demo-trigger
+python3 examples/gate.py /tmp/doorman-demo-trigger     # launch
+```
+
+建一条 job：命令 `python3`，参数 `examples/gate.py /tmp/doorman-demo-trigger`，点 **Run now**。触发文件不存在或为空 → `quiet`；有内容 → 起一个新 agent。在 job 环境里设 `DOORMAN_DEMO_FAIL=1` 可以看 `failed` 路径。
+
+### 定时
+
+- **Cron** — 5 段：分、时、日、月、周。每段支持 `*`、`a-b`、`*/n`、`a-b/n`、逗号列表、单个数字。不支持秒、名字（`jan`/`mon`）、无基数的 `n/step`、`L`/`#`/`W`。日与周两个字段都被限制时取**或**；只要有一个是 `*` 就取**与**。时区用 job 的 IANA 名（默认 daemon 本地），和 Paseo 一样逐分钟找下一个匹配点。
+- **固定间隔** — `every` 若干毫秒。错过的间隔往后滚，不会一次补一堆。
+
+### 占位符与迁移
+
+`cwd` 和每个环境变量的值都会在运行时用 daemon 进程环境展开 `${VAR}`。所以同一份导出的 jobs JSON 可以跟着不同机器上的仓库路径走。**Export** 导出 JSON，**Import** 接受 `{"jobs": [...]}` 或裸数组。
+
+### 目标
+
+- `{ "kind": "new", "provider": "pi" }` — 起新 agent。`provider` 可以写成 `provider/model`；只写 provider 时，Doorman 会向 daemon 要该 provider 的模型列表并取第一个，除非 job 指定了 `model`。`cwd` 默认用 job 的工作目录。agent 会带上 label `doorman/job=<job id>` 和 metadata `{ jobId, runId }`。可选「archive previous」会归档这条 job 上一轮起的 agent。
+- `{ "kind": "agent", "id": "<agent id>" }` — 给已有 agent 发一条。消息排在它当前轮之后（`activeTurnBehavior: "queue"`），绝不打断。
+
+## 限额
+
+- stdout / stderr 各最多 1 MB。
+- prompt 超过 8 KB 截断，运行记录标 `prompt_truncated`。
+- 默认超时 300,000 ms（可配，1 秒 – 1 小时）。
+- 界面显示最近 20 次运行；历史保留 200 次。
+- 通知：`launch_failed` 立即发；连续失败 3 次发一次。
+
+## v1 的边界
+
+- 这是一个本机的、无沙箱的命令执行器。不发布到 Paseo 插件目录，只从本文件夹安装。
+- 插件 server 只在 handler/hook 上下文里拿到 Paseo SDK 连接，定时运行用最近一次。daemon 在跑但完全没有 Paseo 客户端连着、也没有 agent 活动时，起 agent 可能报 `No Paseo connection yet`；打开一次 app 即可。quiet 和 failed 运行不需要连接。
+- job settings 是 host scope：每台 daemon 各一份。跨机器用 Export/Import。
+
+## 开发
+
+```sh
+npm install
+npm run typecheck
+npm test
+```
+
+测试覆盖 cron 子集（含两次 DST 切换）、日字段的或/与规则，以及契约解析与限额。

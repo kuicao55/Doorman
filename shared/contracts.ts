@@ -1,0 +1,157 @@
+import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+
+/**
+ * Where a launch goes.
+ *
+ * `new` creates an agent. `agent` sends a message to an agent that already exists.
+ */
+export const JobTargetSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("new"),
+    /** Provider id, or `provider/model`. A bare provider resolves to its first listed model. */
+    provider: z.string().min(1),
+    /** Model id to append to `provider`. Optional; a `provider/model` string wins. */
+    model: z.string().optional(),
+    /** Overrides the job's cwd for the created agent. Supports `${VAR}` placeholders. */
+    cwd: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal("agent"),
+    /** The id of an existing agent. The prompt is queued behind its running turn. */
+    id: z.string().min(1),
+  }),
+]);
+export type JobTarget = z.infer<typeof JobTargetSchema>;
+
+/** Either standard 5-field cron or a fixed interval. */
+export const JobScheduleSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("cron"), expression: z.string().min(1) }),
+  z.object({ kind: z.literal("every"), everyMs: z.number().int().min(1_000) }),
+]);
+export type JobSchedule = z.infer<typeof JobScheduleSchema>;
+
+/**
+ * One scheduled job. Kept in plugin settings (host scope), not in plugin-data: every client of
+ * this daemon shares it, and removing the plugin installation removes it too.
+ */
+export const JobSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  enabled: z.boolean().default(true),
+  schedule: JobScheduleSchema,
+  /** Executable. Not run through a shell unless the job says so. */
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  /** Working directory. Empty means the daemon's working directory. Supports `${VAR}`. */
+  cwd: z.string().default(""),
+  /** Extra environment variables. Values support `${VAR}`, expanded from the daemon process. */
+  env: z.record(z.string(), z.string()).default({}),
+  timeoutMs: z.number().int().min(1_000).max(3_600_000).default(300_000),
+  target: JobTargetSchema,
+  /** IANA zone used to read a cron expression. Empty means the daemon's zone. */
+  timeZone: z.string().default(""),
+  /** Archive the previous agent this job created before launching a new one. */
+  archivePrevious: z.boolean().default(false),
+});
+export type Job = z.infer<typeof JobSchema>;
+
+export const JobsSettings = defineSettings({
+  id: "jobs",
+  scope: "host",
+  version: 1,
+  schema: z.object({ jobs: z.array(JobSchema).default([]) }),
+});
+export type JobsDocument = z.infer<typeof JobsSettings.schema>;
+
+/** How a run ended. `running` only appears while it is in flight, or after a crash. */
+export const RunStatusSchema = z.enum([
+  "running",
+  "quiet",
+  "launched",
+  "failed",
+  "invalid_contract",
+  "launch_failed",
+]);
+export type RunStatus = z.infer<typeof RunStatusSchema>;
+
+export const RunRecordSchema = z.object({
+  runId: z.string(),
+  jobId: z.string(),
+  jobName: z.string(),
+  startedAt: z.number(),
+  finishedAt: z.number().nullable(),
+  status: RunStatusSchema,
+  exitCode: z.number().nullable(),
+  timedOut: z.boolean(),
+  /** The script's `reason`, or an error summary. */
+  reason: z.string().nullable(),
+  /** `title` from the contract, when it launched. */
+  title: z.string().nullable(),
+  /** What was (or would have been) sent to the agent. Never synthesized from stdout. */
+  prompt: z.string().nullable(),
+  promptTruncated: z.boolean(),
+  agentId: z.string().nullable(),
+  target: JobTargetSchema,
+  /**
+   * Raw output tails for the UI. The full stdout beyond these tails is not kept: only the
+   * contract JSON, which the script itself chose to emit, drives what is sent to an agent.
+   */
+  stdoutTail: z.string(),
+  stderrTail: z.string(),
+  error: z.string().nullable(),
+  trigger: z.enum(["schedule", "manual"]),
+});
+export type RunRecord = z.infer<typeof RunRecordSchema>;
+
+export const JobRuntimeSchema = z.object({
+  jobId: z.string(),
+  nextRunAt: z.number().nullable(),
+  lastRunAt: z.number().nullable(),
+  lastStatus: RunStatusSchema.nullable(),
+  consecutiveFailures: z.number(),
+  running: z.boolean(),
+  lastAgentId: z.string().nullable(),
+});
+export type JobRuntime = z.infer<typeof JobRuntimeSchema>;
+
+export const StateRpc = defineRpc({
+  name: "doorman.state",
+  input: z.object({
+    /** When set, `recentRuns` holds this job's runs only. */
+    jobId: z.string().optional(),
+    /** Most recent runs to return, newest last. */
+    limit: z.number().int().min(1).max(50).optional(),
+  }),
+  output: z.object({
+    now: z.number(),
+    jobs: z.array(JobRuntimeSchema),
+    recentRuns: z.array(RunRecordSchema),
+    badge: z.object({
+      count: z.number(),
+      jobIds: z.array(z.string()),
+    }),
+  }),
+});
+
+export const RunNowRpc = defineRpc({
+  name: "doorman.run",
+  input: z.object({ jobId: z.string() }),
+  output: z.object({
+    started: z.boolean(),
+    runId: z.string().optional(),
+    reason: z.string().optional(),
+  }),
+});
+
+export const ClearBadgeRpc = defineRpc({
+  name: "doorman.clear-badge",
+  input: z.object({}),
+  output: z.object({ ok: z.boolean() }),
+});
+
+/** A stable id for a job created from the UI. */
+export function newJobId(): string {
+  const random = Math.random().toString(36).slice(2, 8);
+  return `job_${Date.now().toString(36)}_${random}`;
+}
