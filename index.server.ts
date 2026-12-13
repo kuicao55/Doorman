@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import type { PaseoApi } from "@getpaseo/client";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { browseDirectory } from "./server/browse";
 import { executeJob, terminateRunningChildren, type ExecuteResult } from "./server/run";
 import { StateStore } from "./server/state";
@@ -16,6 +15,13 @@ import {
   type Job,
   type RunRecord,
 } from "./shared/contracts";
+
+/**
+ * Server code must not import `@getpaseo/client`, even for types: Paseo's plugin compiler
+ * resolves type imports too, and a source install has no dev dependencies. Read the same type
+ * off the plugin SDK instead.
+ */
+type PaseoApi = PluginHandlerContext["paseo"];
 
 /**
  * Doorman's daemon half.

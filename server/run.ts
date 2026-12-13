@@ -1,8 +1,12 @@
 import type { ChildProcess } from "node:child_process";
-import type { PaseoAgentConfig, PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { JobTargetSchema, type Job, type JobTarget, type RunStatus } from "../shared/contracts";
 import { agentConfigFromProfile, findProfile } from "./agent-config";
+
+/** Server code must not import `@getpaseo/client`, even for types; derive them from the SDK. */
+type PaseoApi = PluginHandlerContext["paseo"];
+type PaseoAgentConfig = Parameters<PaseoApi["agents"]["create"]>[0]["config"];
 
 /**
  * Running a job: the command, the contract it answers with, and the agent it may start.
