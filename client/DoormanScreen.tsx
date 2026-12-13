@@ -25,6 +25,8 @@ import {
   RunNowRpc,
   SetupRpc,
   StateRpc,
+  UpdateApplyRpc,
+  UpdateCheckRpc,
   newJobId,
   type BrowseResult,
   type DailyWindow,
@@ -33,8 +35,11 @@ import {
   type JobTarget,
   type ProfileSummary,
   type ProjectSummary,
+  type ProviderModelSummary,
+  type ProviderSummary,
   type RunRecord,
   type RunStatus,
+  type UpdateCheckResult,
 } from "../shared/contracts";
 
 /**
@@ -210,6 +215,10 @@ function windowText(window: DailyWindow | null): string {
   return window ? `${clockText(window.startMinute)}–${clockText(window.endMinute)}` : "all day";
 }
 
+function shortRevision(revision: string | null): string {
+  return revision ? revision.slice(0, 7) : "unknown";
+}
+
 function scheduleText(job: Job): string {
   const base = describeSchedule(job);
   return job.window ? `${base} · ${windowText(job.window)}` : base;
@@ -267,6 +276,17 @@ function useStyles(theme: Theme, compact: boolean) {
         },
         title: { color: theme.colors.foreground, fontSize: 20, fontWeight: "700", flexShrink: 1 },
         subtitle: { color: theme.colors.foregroundMuted, fontSize: 11, marginTop: 1 },
+        updateBanner: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 8,
+          paddingHorizontal: 16,
+          paddingVertical: 10,
+          borderBottomWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+        },
         body: { flex: 1, flexDirection: compact ? "column" : "row" },
         list: {
           width: compact ? "100%" : 320,
@@ -385,6 +405,14 @@ function useStyles(theme: Theme, compact: boolean) {
           alignItems: "center",
           gap: 8,
           backgroundColor: theme.colors.surface0,
+        },
+        optionRow: {
+          paddingVertical: 9,
+          borderBottomWidth: 1,
+          borderColor: theme.colors.border,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
         },
         choice: {
           paddingHorizontal: 10,
@@ -573,6 +601,11 @@ function DoormanScreen({ theme, host, layout, params }: PluginScreenProps) {
   const runNowRpc = useRpc(RunNowRpc);
   const clearBadgeRpc = useRpc(ClearBadgeRpc);
   const setupRpc = useRpc(SetupRpc);
+  const updateCheckRpc = useRpc(UpdateCheckRpc);
+  const updateApplyRpc = useRpc(UpdateApplyRpc);
+  const [update, setUpdate] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
 
   const jobs: Job[] = settings.status === "ready" ? settings.values.jobs : [];
   const [selectedId, setSelectedId] = useState<string | null>(params.jobId ?? null);
@@ -628,6 +661,47 @@ function DoormanScreen({ theme, host, layout, params }: PluginScreenProps) {
     },
     onError: (error) => toast.error(error instanceof Error ? error.message : String(error)),
   });
+
+  const checkUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const result = await updateCheckRpc({});
+      setUpdate(result);
+      if (result.error) {
+        toast.error(result.error);
+      } else if (result.updateAvailable) {
+        toast.show(`Update available: ${shortRevision(result.latestRevision)}`, {
+          variant: "info",
+        });
+      } else {
+        toast.show(`Doorman is up to date (${shortRevision(result.currentRevision)})`, {
+          variant: "success",
+        });
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const installUpdate = async () => {
+    setApplyingUpdate(true);
+    try {
+      const result = await updateApplyRpc({});
+      if (!result.started) {
+        toast.error(result.error ?? "Could not start the update");
+        setApplyingUpdate(false);
+        return;
+      }
+      toast.show("Updating Doorman. Paseo will reload the plugin.", { variant: "info" });
+      // If no restart follows (for example the remote moved back), let the button recover.
+      setTimeout(() => setApplyingUpdate(false), 60_000);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+      setApplyingUpdate(false);
+    }
+  };
 
   const saveJobs = async (next: Job[]): Promise<boolean> => {
     if (settings.status !== "ready") {
@@ -689,8 +763,34 @@ function DoormanScreen({ theme, host, layout, params }: PluginScreenProps) {
             {subtitle}
           </Text>
         </View>
+        <Button
+          label={checkingUpdate ? "Checking…" : "Check update"}
+          disabled={checkingUpdate}
+          onPress={() => void checkUpdate()}
+          styles={styles}
+        />
         <Button label="New job" primary onPress={startNew} styles={styles} />
       </View>
+
+      {update?.updateAvailable ? (
+        <View style={styles.updateBanner}>
+          <Text style={styles.text}>
+            Update available · {shortRevision(update.currentRevision)} →{" "}
+            {shortRevision(update.latestRevision)}
+          </Text>
+          <View style={styles.grow} />
+          <Button
+            label={applyingUpdate ? "Updating…" : "Update now"}
+            primary
+            disabled={applyingUpdate}
+            onPress={() => void installUpdate()}
+            styles={styles}
+          />
+          <Pressable accessibilityRole="button" onPress={() => setUpdate(null)}>
+            <Text style={styles.link}>Dismiss</Text>
+          </Pressable>
+        </View>
+      ) : null}
 
       <View style={styles.body}>
         {layout.compact && selected ? null : (
@@ -782,6 +882,7 @@ function DoormanScreen({ theme, host, layout, params }: PluginScreenProps) {
             theme={theme}
             styles={styles}
             profiles={setupQuery.data?.profiles ?? []}
+            providers={setupQuery.data?.providers ?? []}
             projects={setupQuery.data?.projects ?? []}
             home={setupQuery.data?.home ?? ""}
             setupError={setupQuery.data?.errors.join("\n") ?? null}
@@ -1113,6 +1214,7 @@ function defaultJob(): Job {
     target: { kind: "new", provider: "pi" },
     timeZone: "",
     archivePrevious: false,
+    archiveOnFinish: true,
   };
 }
 
@@ -1141,6 +1243,7 @@ function JobForm({
   theme,
   styles,
   profiles,
+  providers,
   projects,
   home,
   setupError,
@@ -1151,6 +1254,7 @@ function JobForm({
   theme: Theme;
   styles: Styles;
   profiles: ProfileSummary[];
+  providers: ProviderSummary[];
   projects: ProjectSummary[];
   home: string;
   setupError: string | null;
@@ -1180,6 +1284,8 @@ function JobForm({
   const [browseLoading, setBrowseLoading] = useState(false);
   const [pathText, setPathText] = useState(job.cwd || home);
   const [onlyScripts, setOnlyScripts] = useState(true);
+  const [agentSearch, setAgentSearch] = useState("");
+  const [agentFilter, setAgentFilter] = useState<string>("all");
 
   const patch = (value: Partial<Job>) => setDraft((current) => ({ ...current, ...value }));
 
@@ -1234,6 +1340,28 @@ function JobForm({
   const currentProfile = selectedProfileId
     ? profiles.find((profile) => profile.id === selectedProfileId) ?? null
     : null;
+  const currentTarget = draft.target.kind === "new" ? draft.target : null;
+  const currentProvider = currentTarget?.provider
+    ? providers.find((provider) => provider.id === currentTarget.provider) ?? null
+    : null;
+  const currentModel =
+    currentProvider && currentTarget?.model
+      ? currentProvider.models.find((model) => model.id === currentTarget.model) ?? null
+      : null;
+  const currentTargetLabel = currentProfile
+    ? currentProfile.name
+    : currentTarget?.provider
+      ? `${currentProvider?.label ?? currentTarget.provider}${
+          currentTarget.model ? ` / ${currentModel?.label ?? currentTarget.model}` : ""
+        }`
+      : "Choose an agent";
+  const currentTargetDetail = currentProfile
+    ? `${currentProfile.provider}${currentProfile.model ? `/${currentProfile.model}` : ""}`
+    : currentModel
+      ? `${currentProvider?.id ?? currentTarget?.provider}/${currentModel.id}`
+      : currentTarget?.provider
+        ? "Pick a model, or type provider/model below"
+        : "Use a saved profile or pick a model";
   const currentProject = projects.find((project) => project.path === draft.cwd) ?? null;
 
   const chooseProject = (project: ProjectSummary) => {
@@ -1249,8 +1377,32 @@ function JobForm({
       return {
         ...current,
         target: profile
-          ? { ...current.target, profileId: profile.id, profileName: profile.name }
+          ? {
+              ...current.target,
+              profileId: profile.id,
+              profileName: profile.name,
+              provider: profile.provider,
+              model: profile.model ?? undefined,
+            }
           : { ...current.target, profileId: undefined, profileName: undefined },
+      };
+    });
+    setView("form");
+  };
+
+  const chooseModel = (provider: ProviderSummary, model: ProviderModelSummary) => {
+    if (draft.target.kind !== "new") return;
+    setDraft((current) => {
+      if (current.target.kind !== "new") return current;
+      return {
+        ...current,
+        target: {
+          ...current.target,
+          profileId: undefined,
+          profileName: undefined,
+          provider: provider.id,
+          model: model.id,
+        },
       };
     });
     setView("form");
@@ -1476,42 +1628,159 @@ function JobForm({
   }
 
   if (view === "profile") {
+    const query = agentSearch.trim().toLowerCase();
+    const matches = (...values: Array<string | null | undefined>) =>
+      query === "" || values.some((value) => value?.toLowerCase().includes(query));
+    const visibleProfiles = profiles.filter((profile) =>
+      matches(profile.name, profile.provider, profile.model),
+    );
+    const providerRows = providers
+      .filter((provider) => agentFilter === "all" || agentFilter === provider.id)
+      .map((provider) => ({
+        provider,
+        models: provider.models.filter((model) =>
+          matches(provider.label, model.id, model.label, model.description),
+        ),
+      }))
+      .filter((row) => row.models.length > 0);
+    const showProfiles = agentFilter === "all" || agentFilter === "profiles";
+    const modelLimit = query ? 60 : 12;
+
     return (
       <Modal.Content>
         <Pressable accessibilityRole="button" onPress={() => setView("form")} style={styles.back}>
           <Text style={styles.muted}>‹ Back</Text>
         </Pressable>
-        <Text style={styles.section}>AGENT PROFILE</Text>
-        {profiles.map((profile) => (
-          <Pressable
-            key={profile.id}
-            accessibilityRole="button"
-            onPress={() => chooseProfile(profile)}
-            style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}
-          >
-            <View style={styles.row}>
-              <Text style={styles.text}>{profile.name}</Text>
-              <View style={styles.grow} />
-              {profile.id === currentProfile?.id ? <Text style={styles.small}>selected</Text> : null}
+        <TextInput
+          value={agentSearch}
+          onChangeText={setAgentSearch}
+          placeholder="Search models and profiles…"
+          placeholderTextColor={styles.muted.color}
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={styles.input}
+        />
+        <View style={styles.wrap}>
+          <Choice
+            label="All"
+            active={agentFilter === "all"}
+            onPress={() => setAgentFilter("all")}
+            styles={styles}
+          />
+          <Choice
+            label="Profiles"
+            active={agentFilter === "profiles"}
+            onPress={() => setAgentFilter("profiles")}
+            styles={styles}
+          />
+          {providers.map((provider) => (
+            <Choice
+              key={provider.id}
+              label={provider.label}
+              active={agentFilter === provider.id}
+              onPress={() => setAgentFilter(provider.id)}
+              styles={styles}
+            />
+          ))}
+        </View>
+
+        {showProfiles ? (
+          <>
+            <Text style={styles.section}>PROFILES</Text>
+            {visibleProfiles.map((profile) => (
+              <Pressable
+                key={profile.id}
+                accessibilityRole="button"
+                onPress={() => chooseProfile(profile)}
+                style={styles.optionRow}
+              >
+                <View style={styles.grow}>
+                  <Text style={styles.text}>{profile.name}</Text>
+                  <Text style={styles.small} numberOfLines={1}>
+                    {profile.provider}
+                    {profile.model ? `/${profile.model}` : ""}
+                  </Text>
+                </View>
+                {profile.id === currentProfile?.id ? (
+                  <Text style={styles.small}>selected</Text>
+                ) : null}
+              </Pressable>
+            ))}
+            {visibleProfiles.length === 0 ? (
+              <Text style={styles.muted}>No saved profiles match “{agentSearch}”.</Text>
+            ) : null}
+          </>
+        ) : null}
+
+        {providerRows.map(({ provider, models }) => {
+          const shown = models.slice(0, modelLimit);
+          return (
+            <View key={provider.id} style={{ gap: 2 }}>
+              <Text style={styles.section}>{provider.label.toUpperCase()}</Text>
+              {provider.description && !query ? (
+                <Text style={styles.small}>{provider.description}</Text>
+              ) : null}
+              {shown.map((model) => {
+                const selected =
+                  !currentProfile &&
+                  currentTarget?.provider === provider.id &&
+                  currentTarget?.model === model.id;
+                return (
+                  <Pressable
+                    key={model.id}
+                    accessibilityRole="button"
+                    onPress={() => chooseModel(provider, model)}
+                    style={styles.optionRow}
+                  >
+                    <View style={styles.grow}>
+                      <View style={styles.row}>
+                        <Text style={styles.text} numberOfLines={1}>
+                          {model.label}
+                        </Text>
+                        {model.isDefault ? <Text style={styles.small}>default</Text> : null}
+                        {model.legacy ? <Text style={styles.small}>legacy</Text> : null}
+                      </View>
+                      <Text style={styles.small} numberOfLines={1}>
+                        {provider.id}/{model.id}
+                        {model.description ? ` · ${model.description}` : ""}
+                      </Text>
+                    </View>
+                    {selected ? <Text style={styles.small}>selected</Text> : null}
+                  </Pressable>
+                );
+              })}
+              {models.length > shown.length ? (
+                <Text style={styles.small}>
+                  {models.length - shown.length} more {provider.label} models — search to narrow.
+                </Text>
+              ) : null}
             </View>
-            <Text style={styles.small}>
-              {profile.provider}
-              {profile.model ? `/${profile.model}` : ""}
-            </Text>
-          </Pressable>
-        ))}
+          );
+        })}
+
+        {providers.length === 0 ? (
+          <Text style={styles.muted}>
+            No Paseo models are available on this host. Use a custom provider below.
+          </Text>
+        ) : null}
+        {query && visibleProfiles.length === 0 && providerRows.length === 0 ? (
+          <Text style={styles.muted}>No models or profiles match “{agentSearch}”.</Text>
+        ) : null}
+
         <Pressable
           accessibilityRole="button"
           onPress={() => chooseProfile(null)}
-          style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}
+          style={styles.optionRow}
         >
-          <Text style={styles.text}>Custom provider</Text>
-          <Text style={styles.small}>Type a provider or provider/model yourself</Text>
+          <View style={styles.grow}>
+            <Text style={styles.text}>Custom provider</Text>
+            <Text style={styles.small}>Type a provider or provider/model yourself</Text>
+          </View>
         </Pressable>
         {profiles.length === 0 ? (
           <Text style={styles.muted}>
-            No saved agent profiles on this host. Create one in Paseo's settings, or use a custom
-            provider.
+            No saved agent profiles on this host. Create one in Paseo's settings, or pick a model
+            above.
           </Text>
         ) : null}
       </Modal.Content>
@@ -1757,12 +2026,10 @@ function JobForm({
               <Icon name="UserRound" size={14} color={theme.colors.foregroundMuted} />
               <View style={styles.grow}>
                 <Text style={styles.text} numberOfLines={1}>
-                  {currentProfile?.name ?? (draft.target.profileId ? draft.target.profileId : "Custom provider")}
+                  {currentTargetLabel}
                 </Text>
                 <Text style={styles.small} numberOfLines={1}>
-                  {currentProfile
-                    ? `${currentProfile.provider}${currentProfile.model ? `/${currentProfile.model}` : ""}`
-                    : "Use a saved Paseo profile, or type a provider"}
+                  {currentTargetDetail}
                 </Text>
               </View>
               <Text style={styles.small}>Change</Text>
@@ -1791,6 +2058,24 @@ function JobForm({
             ? "The script supplies the prompt; the agent runs it."
             : "Each run sends the prompt above to this agent."}
         </Text>
+        {draft.target.kind === "new" ? (
+          <>
+            <Choice
+              label={
+                draft.archiveOnFinish
+                  ? "Archive each run when it finishes: on"
+                  : "Archive each run when it finishes: off"
+              }
+              active={draft.archiveOnFinish}
+              onPress={() => patch({ archiveOnFinish: !draft.archiveOnFinish })}
+              styles={styles}
+            />
+            <Text style={styles.small}>
+              Like a Paseo schedule: the finished conversation is archived, so the list stays
+              clear. Turn off to keep every run.
+            </Text>
+          </>
+        ) : null}
       </View>
 
       <Pressable
@@ -1860,12 +2145,6 @@ function JobForm({
               styles={styles}
             />
           ) : null}
-          <Choice
-            label={draft.archivePrevious ? "Archive previous agent: on" : "Archive previous agent: off"}
-            active={draft.archivePrevious}
-            onPress={() => patch({ archivePrevious: !draft.archivePrevious })}
-            styles={styles}
-          />
         </View>
       ) : null}
 

@@ -79,8 +79,16 @@ export const JobSchema = z.object({
   target: JobTargetSchema,
   /** IANA zone used to read the cron expression and the daily window. Empty = daemon zone. */
   timeZone: z.string().default(""),
-  /** Archive the previous agent this job created before launching a new one. */
+  /**
+   * Legacy cleanup: archive the previous agent this job created when the next one launches.
+   * `archiveOnFinish` handles repeated runs without waiting for the next launch.
+   */
   archivePrevious: z.boolean().default(false),
+  /**
+   * Archive a newly created agent once its first turn ends. Paseo's own schedules default to
+   * this, so repeated runs do not pile up conversations.
+   */
+  archiveOnFinish: z.boolean().default(true),
 });
 export type Job = z.infer<typeof JobSchema>;
 
@@ -187,6 +195,25 @@ export const ProfileSummarySchema = z.object({
 });
 export type ProfileSummary = z.infer<typeof ProfileSummarySchema>;
 
+/** One model a provider offers, for the picker. */
+export const ProviderModelSummarySchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string().nullable(),
+  isDefault: z.boolean(),
+  legacy: z.boolean(),
+});
+export type ProviderModelSummary = z.infer<typeof ProviderModelSummarySchema>;
+
+/** An enabled provider with the models it can start. */
+export const ProviderSummarySchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string().nullable(),
+  models: z.array(ProviderModelSummarySchema),
+});
+export type ProviderSummary = z.infer<typeof ProviderSummarySchema>;
+
 /** A Paseo project on this host, used as the job's working directory. */
 export const ProjectSummarySchema = z.object({
   id: z.string(),
@@ -200,6 +227,7 @@ export const SetupRpc = defineRpc({
   input: z.object({}),
   output: z.object({
     profiles: z.array(ProfileSummarySchema),
+    providers: z.array(ProviderSummarySchema),
     projects: z.array(ProjectSummarySchema),
     home: z.string(),
     /** Read failures (for example an unreachable host), shown in the editor. */
@@ -235,6 +263,31 @@ export const ClearBadgeRpc = defineRpc({
   input: z.object({}),
   output: z.object({ ok: z.boolean() }),
 });
+
+/** Check the installed plugin's Git source for a newer commit. */
+export const UpdateCheckRpc = defineRpc({
+  name: "doorman.update-check",
+  input: z.object({}),
+  output: z.object({
+    currentRevision: z.string().nullable(),
+    latestRevision: z.string().nullable(),
+    updateAvailable: z.boolean(),
+    /** Human-readable failure, for example when the Paseo CLI cannot be found. */
+    error: z.string().nullable(),
+  }),
+});
+export type UpdateCheckResult = z.infer<typeof UpdateCheckRpc.output>;
+
+/** Ask the host to install the available update. The plugin restarts afterwards. */
+export const UpdateApplyRpc = defineRpc({
+  name: "doorman.update-apply",
+  input: z.object({}),
+  output: z.object({
+    started: z.boolean(),
+    error: z.string().nullable(),
+  }),
+});
+export type UpdateApplyResult = z.infer<typeof UpdateApplyRpc.output>;
 
 /** A stable id for a job created from the UI. */
 export function newJobId(): string {

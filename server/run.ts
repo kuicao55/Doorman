@@ -333,6 +333,9 @@ async function launchAgent(
     title: title ?? job.name,
     labels: { "doorman/job": job.id },
     metadata: { jobId: job.id, runId },
+    // Paseo schedules archive their run when it finishes; do the same so repeated runs do not
+    // leave a conversation and workspace behind.
+    autoArchive: job.archiveOnFinish,
   });
   return handle.id;
 }

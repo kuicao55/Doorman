@@ -41,6 +41,18 @@ npm run typecheck && npm test
 paseo plugin reload doorman
 ```
 
+### Updating
+
+The header's **Check update** runs `paseo plugin update doorman --check --json` on the daemon host
+and compares the installed revision with the source's latest commit. **Update now** starts
+`paseo plugin update doorman --yes`; the daemon stops this plugin and loads the new revision, so
+the screen reconnects. The same commands work from a terminal:
+
+```sh
+paseo plugin update doorman --check
+paseo plugin update doorman
+```
+
 Open the Doorman screen from the sidebar, or Command Center → "Doorman".
 
 ### Which host runs the job?
@@ -60,8 +72,12 @@ execute on the client device that happens to be viewing the screen.
 - **New job** — name, what each run does, project, script (with a file browser on the daemon host),
   schedule, and agent. Choosing a `.py`, `.sh`, `.js`, or `.rb` file sets its interpreter
   automatically. Advanced holds the environment, timeout, time zone, and custom provider/model.
-- **Agent** — pick a saved Paseo agent profile to reuse its provider, model, mode, thinking
-  option, options, and system prompt; or choose **Custom provider** and type one.
+- **Agent picker** — search saved Paseo profiles or any enabled provider's models, grouped by
+  provider (Claude, Codex, Pi, Cursor, …). Picking a model stores `provider` + `model`; picking a
+  profile copies its full configuration. Choosing the same model again is not required: type a
+  `provider/model` under Advanced for anything the picker does not list.
+- **Check update** — in the header. It asks the Paseo CLI for the latest Git revision; when there
+  is a newer one, **Update now** installs it and Paseo reloads the plugin.
 
 ## Run modes
 
@@ -154,9 +170,16 @@ how one exported job document can follow a repository path that differs per mach
   `provider/model`; with a bare provider, Doorman asks the daemon for that provider's model list
   and uses the first entry, unless the job sets `model`.
   The agent is created with label `doorman/job=<job id>` and metadata `{ jobId, runId }`.
-  Optional **archive previous** archives the agent this job created last time.
+- `archiveOnFinish` (default `true`) — Paseo schedules behave this way: each run gets its own agent,
+  which is archived when its first turn ends (`turn_completed`, `turn_failed`, or `turn_canceled`).
+  Repeated runs therefore do not leave a growing list of conversations. Set it to `false` to keep
+  every run active.
+- `archivePrevious` (legacy, default `false`) — archive the agent this job created last time when
+  the next one launches. Useful when `archiveOnFinish` is off but you still want only the latest
+  run kept.
 - `{ "kind": "agent", "id": "<agent id>" }` — send the prompt to an existing agent. The message
-  is queued behind its running turn (`activeTurnBehavior: "queue"`); it never interrupts.
+  is queued behind its running turn (`activeTurnBehavior: "queue"`); it never interrupts. This is
+  the other way to avoid new conversations: every run lands in the same agent.
 
 ## Limits
 

@@ -78,6 +78,7 @@ describe("job modes", () => {
     expect(job.mode).toBe("script");
     expect(job.window).toBeNull();
     expect(job.agentPrompt).toBe("");
+    expect(job.archiveOnFinish).toBe(true);
   });
 
   it("accepts a direct-agent job with a daily window", () => {

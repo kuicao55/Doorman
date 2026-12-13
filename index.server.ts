@@ -4,6 +4,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import { browseDirectory } from "./server/browse";
 import { executeJob, terminateRunningChildren, type ExecuteResult } from "./server/run";
 import { StateStore } from "./server/state";
+import { applyUpdate, checkForUpdate } from "./server/update";
 import {
   inDailyWindow,
   minuteOfDay,
@@ -17,7 +18,10 @@ import {
   RunNowRpc,
   SetupRpc,
   StateRpc,
+  UpdateApplyRpc,
+  UpdateCheckRpc,
   type Job,
+  type ProviderSummary,
   type RunRecord,
 } from "./shared/contracts";
 
@@ -381,6 +385,7 @@ export default function contribute(server: PluginServerContext) {
     capture(paseo);
     const errors: string[] = [];
     let profiles: Awaited<ReturnType<typeof readProfiles>> = [];
+    let providers: ProviderSummary[] = [];
     let projects: Awaited<ReturnType<typeof readProjects>> = [];
 
     async function readProfiles() {
@@ -391,6 +396,26 @@ export default function contribute(server: PluginServerContext) {
         provider: profile.provider,
         model: profile.model ?? null,
       }));
+    }
+    async function readProviders(): Promise<ProviderSummary[]> {
+      const snapshot = await paseo.providers.snapshot();
+      return snapshot.entries
+        .filter((entry) => entry.enabled !== false)
+        .map((entry) => ({
+          id: entry.provider,
+          label: entry.label ?? entry.provider,
+          description: entry.description ?? null,
+          models: (entry.models ?? [])
+            .filter((model) => model.isSelectable !== false)
+            .map((model) => ({
+              id: model.id,
+              label: model.label || model.id,
+              description: model.description ?? null,
+              isDefault: model.isDefault === true,
+              legacy: model.legacy === true,
+            })),
+        }))
+        .filter((entry) => entry.models.length > 0);
     }
     async function readProjects() {
       const result = await paseo.projects.list();
@@ -409,6 +434,13 @@ export default function contribute(server: PluginServerContext) {
       );
     }
     try {
+      providers = await readProviders();
+    } catch (error) {
+      errors.push(
+        `Could not read Paseo models: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    try {
       projects = await readProjects();
     } catch (error) {
       errors.push(
@@ -418,10 +450,14 @@ export default function contribute(server: PluginServerContext) {
 
     profiles.sort((a, b) => a.name.localeCompare(b.name));
     projects.sort((a, b) => a.name.localeCompare(b.name));
-    return { profiles, projects, home: homedir(), errors };
+    return { profiles, providers, projects, home: homedir(), errors };
   });
 
   server.handle(BrowseRpc, async ({ path }) => browseDirectory(path));
+
+  server.handle(UpdateCheckRpc, async () => checkForUpdate());
+
+  server.handle(UpdateApplyRpc, async () => applyUpdate());
 
   server.handle(ClearBadgeRpc, async () => {
     await loaded;

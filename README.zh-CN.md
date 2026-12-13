@@ -33,6 +33,18 @@ paseo plugin update doorman          # 拉新提交
 paseo plugin install /path/to/Doorman
 ```
 
+### 更新
+
+界面顶部的 **Check update** 会在 daemon 主机上执行 `paseo plugin update doorman --check
+--json`，把已安装版本和源里的最新提交对比。发现新版本时出现 **Update now**，点击后执行
+`paseo plugin update doorman --yes`；daemon 会停掉插件、装载新版本，界面自动重连。终端里
+也可以直接跑：
+
+```sh
+paseo plugin update doorman --check
+paseo plugin update doorman
+```
+
 侧栏打开 Doorman 界面，或在 Command Center 里搜 “Doorman”。
 
 ### 任务到底跑在哪台机器？
@@ -51,8 +63,10 @@ paseo plugin install /path/to/Doorman
 - **新建任务** — 名称、每次运行做什么、项目、脚本（可在 daemon 主机上浏览文件）、计划、
   agent。选 `.py`、`.sh`、`.js` 或 `.rb` 会自动配上解释器。Advanced 里放环境变量、超时、
   时区和自定义 provider/model。
-- **Agent** — 选一个 Paseo 里保存的 agent profile，复用它的 provider、model、mode、
-  thinking、options 和 system prompt；也可以选 **Custom provider** 自己填。
+- **Agent 选择器** — 搜索 Paseo 里保存的 profile，或任意已启用 provider 的模型，按
+  provider 分组（Claude、Codex、Pi、Cursor……）。选模型会保存 `provider` + `model`；选
+  profile 会复制完整的 profile 配置。列表里没有的，可以在 Advanced 里直接填
+  `provider/model`。
 
 ## 运行模式
 
@@ -119,8 +133,10 @@ python3 examples/gate.py /tmp/doorman-demo-trigger     # launch
 ### 目标
 
 - `{ "kind": "new", "profileId": "<id>" }` — 用 Paseo 里保存的 agent profile 起新 agent。Doorman 复制 profile 的 provider、model、mode、thinking、options 和 system prompt，再填入 prompt（闸门模式用脚本给的，agent 模式用 `agentPrompt`）。profile 必须存在于这台 daemon；`profileName` 只用于显示，`cwd` 默认用 job 的工作目录。
-- `{ "kind": "new", "provider": "pi" }` — 不用 profile，直接起新 agent。`provider` 可以写成 `provider/model`；只写 provider 时，Doorman 会向 daemon 要该 provider 的模型列表并取第一个，除非 job 指定了 `model`。agent 会带上 label `doorman/job=<job id>` 和 metadata `{ jobId, runId }`。可选「archive previous」会归档这条 job 上一轮起的 agent。
-- `{ "kind": "agent", "id": "<agent id>" }` — 给已有 agent 发一条。消息排在它当前轮之后（`activeTurnBehavior: "queue"`），绝不打断。
+- `{ "kind": "new", "provider": "pi" }` — 不用 profile，直接起新 agent。`provider` 可以写成 `provider/model`；只写 provider 时，Doorman 会向 daemon 要该 provider 的模型列表并取第一个，除非 job 指定了 `model`。agent 会带上 label `doorman/job=<job id>` 和 metadata `{ jobId, runId }`。
+- `archiveOnFinish`（默认 `true`）— 和 Paseo 内置 schedule 一样：每轮运行有自己的 agent，第一轮结束（`turn_completed`、`turn_failed` 或 `turn_canceled`）后这个 agent 会被归档。所以反复运行不会越积越多。设为 `false` 可以保留每一轮的对话。
+- `archivePrevious`（旧字段，默认 `false`）— 下一轮起新 agent 时归档上一轮那个。适合关掉 `archiveOnFinish`、但仍只想留最新一轮的情况。
+- `{ "kind": "agent", "id": "<agent id>" }` — 给已有 agent 发一条。消息排在它当前轮之后（`activeTurnBehavior: "queue"`），绝不打断。这也是避免产生新对话的另一种方式：每轮都落在同一个 agent 里。
 
 ## 限额
 
