@@ -292,6 +292,12 @@ export default function contribute(server: PluginServerContext) {
     const limit = input.limit ?? RUNS_FOR_STATE;
     const runtimes = jobs.map((job) => {
       const runtime = store.runtime(job.id);
+      const runs = store.recentRuns(20, job.id);
+      const lastFinished = [...runs].reverse().find((record) => record.status !== "running");
+      const lastDurationMs =
+        lastFinished && lastFinished.finishedAt !== null
+          ? lastFinished.finishedAt - lastFinished.startedAt
+          : null;
       return {
         jobId: job.id,
         nextRunAt: runtime.nextRunAt,
@@ -300,6 +306,9 @@ export default function contribute(server: PluginServerContext) {
         consecutiveFailures: runtime.consecutiveFailures,
         running: running.has(job.id),
         lastAgentId: runtime.lastAgentId,
+        lastReason: lastFinished?.reason ?? null,
+        lastDurationMs,
+        recentStatuses: runs.map((record) => record.status),
       };
     });
     const failing = store.failingJobIds();

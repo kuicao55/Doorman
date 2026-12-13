@@ -112,6 +112,12 @@ export const JobRuntimeSchema = z.object({
   consecutiveFailures: z.number(),
   running: z.boolean(),
   lastAgentId: z.string().nullable(),
+  /** The last finished run's human reason, for the job card. */
+  lastReason: z.string().nullable(),
+  /** Wall-clock duration of the last finished run. */
+  lastDurationMs: z.number().nullable(),
+  /** Oldest to newest, at most the last 20 runs. Feeds the status strip. */
+  recentStatuses: z.array(RunStatusSchema),
 });
 export type JobRuntime = z.infer<typeof JobRuntimeSchema>;
 
