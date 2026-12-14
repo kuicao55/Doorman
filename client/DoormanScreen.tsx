@@ -729,7 +729,10 @@ function DoormanScreen({ theme, host, layout, params }: PluginScreenProps) {
       toast.error("Job settings are not available yet");
       return false;
     }
-    const saved = await settings.save({ jobs: next }, settings.revision);
+    // Settings travel as JSON values; Zod optional fields can leave explicit `undefined` keys
+    // that the transport rejects as "Invalid input". Serializing first drops them.
+    const values = JSON.parse(JSON.stringify({ jobs: next })) as { jobs: Job[] };
+    const saved = await settings.save(values, settings.revision);
     if (!saved) {
       toast.error(settings.saveError ?? "Could not save. Another client may have changed the jobs.");
     }
