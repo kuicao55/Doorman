@@ -69,7 +69,9 @@ paseo plugin update doorman
   provider 分组（Claude、Codex、Pi、Cursor……）。选模型会保存 `provider` + `model`；选
   profile 会复制完整的 profile 配置。列表里没有的，可以在 Advanced 里直接填
   `provider/model`。目标有三种：每轮新建、**managed agent**（按天/周/月复用，过期或上下文
-  将满才换新）、固定一个已有 agent。
+  将满才换新）、固定一个已有 agent。任务还可以绑定一个 Paseo **Workspace**：此后这个任务
+  新建或 managed 轮换出来的 agent 都只落在该 Workspace 里。之前保存的任务保持 **Auto**
+  （Paseo 为每个新 agent 建 Workspace），不会被打扰；在任务里 Edit 即可指定 Workspace。
 
 ## 运行模式
 
@@ -133,6 +135,16 @@ python3 examples/gate.py /tmp/doorman-demo-trigger     # launch
 
 `cwd` 和每个环境变量的值都会在运行时用 daemon 进程环境展开 `${VAR}`。所以同一份导出的 jobs JSON 可以跟着不同机器上的仓库路径走。**Export** 导出 JSON，**Import** 接受 `{"jobs": [...]}` 或裸数组。
 
+### 任务绑定的 Workspace
+
+job 有可选字段 `workspaceId` 和 `workspaceName`。设置 `workspaceId` 后，`new` 和 `managed`
+目标改用 `paseo.workspaces.ref(id).agents.create(...)` 创建 agent，而不是
+`paseo.agents.create(...)`，所以每轮运行和每次 managed 换新都留在同一个 Workspace 里。
+绑定后 managed 轮换按 Workspace 判断是否需要换新，不再比较工作目录。如果之后删掉/归档了这个
+Workspace，下次启动会记为 `launch_failed`，需要重新选一个 Workspace 或改回 Auto。
+`workspaceId` 为 `null`（默认值，也是已有任务保留下来的状态）时行为不变：Paseo 为每个新
+agent 建一个 Workspace。`agent` 目标不受影响。
+
 ### 目标
 
 - `{ "kind": "new", "profileId": "<id>" }` — 用 Paseo 里保存的 agent profile 起新 agent。Doorman 复制 profile 的 provider、model、mode、thinking、options 和 system prompt，再填入 prompt（闸门模式用脚本给的，agent 模式用 `agentPrompt`）。profile 必须存在于这台 daemon；`profileName` 只用于显示，`cwd` 默认用 job 的工作目录。
@@ -156,7 +168,8 @@ python3 examples/gate.py /tmp/doorman-demo-trigger     # launch
 - job 和脚本路径都属于 daemon 主机：文件浏览器列的是那台机器的文件系统，agent profile 也读那台机器的 daemon 配置。
 - 插件 server 只在 handler/hook 上下文里拿到 Paseo SDK 连接，定时运行用最近一次。daemon 在跑但完全没有 Paseo 客户端连着、也没有 agent 活动时，起 agent 可能报 `No Paseo connection yet`；打开一次 app 即可。quiet 和 failed 运行不需要连接。
 - job settings 是 host scope：每台 daemon 各一份。跨机器用 Export/Import。
-- managed agent 换新时归档的是对话，不是 Paseo 为它创建的 workspace。归档对话默认不显示，但历史仍可查询。
+- managed agent 换新时归档的是旧 agent 会话。Auto 模式下 Paseo 为它创建的 Workspace 不会归档；
+  任务绑定 Workspace 后，换新只是在同一个 Workspace 里更换 Agent Session。归档对话默认不显示，但历史仍可查询。
 
 ## 开发
 

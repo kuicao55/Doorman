@@ -23,6 +23,7 @@ import {
   type Job,
   type ProviderSummary,
   type RunRecord,
+  type WorkspaceSummary,
 } from "./shared/contracts";
 
 /**
@@ -387,6 +388,7 @@ export default function contribute(server: PluginServerContext) {
     let profiles: Awaited<ReturnType<typeof readProfiles>> = [];
     let providers: ProviderSummary[] = [];
     let projects: Awaited<ReturnType<typeof readProjects>> = [];
+    let workspaces: WorkspaceSummary[] = [];
 
     async function readProfiles() {
       const result = await paseo.config.get();
@@ -426,6 +428,20 @@ export default function contribute(server: PluginServerContext) {
       }));
     }
 
+    async function readWorkspaces(): Promise<WorkspaceSummary[]> {
+      const result = await paseo.workspaces.list({ page: { limit: 200 } });
+      return result.entries
+        .filter((workspace) => !workspace.internal && !workspace.background && !workspace.archivingAt)
+        .map((workspace) => ({
+          id: workspace.id,
+          name: workspace.name,
+          title: workspace.title ?? null,
+          directory: workspace.workspaceDirectory ?? null,
+          projectId: workspace.projectId,
+          projectName: workspace.projectCustomName || workspace.projectDisplayName,
+        }));
+    }
+
     try {
       profiles = await readProfiles();
     } catch (error) {
@@ -447,10 +463,21 @@ export default function contribute(server: PluginServerContext) {
         `Could not read Paseo projects: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    try {
+      workspaces = await readWorkspaces();
+    } catch (error) {
+      errors.push(
+        `Could not read Paseo workspaces: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
 
     profiles.sort((a, b) => a.name.localeCompare(b.name));
     projects.sort((a, b) => a.name.localeCompare(b.name));
-    return { profiles, providers, projects, home: homedir(), errors };
+    workspaces.sort(
+      (a, b) =>
+        a.projectName.localeCompare(b.projectName) || a.name.localeCompare(b.name),
+    );
+    return { profiles, providers, projects, workspaces, home: homedir(), errors };
   });
 
   server.handle(BrowseRpc, async ({ path }) => browseDirectory(path));

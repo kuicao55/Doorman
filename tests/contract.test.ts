@@ -106,6 +106,8 @@ describe("job modes", () => {
     expect(job.window).toBeNull();
     expect(job.agentPrompt).toBe("");
     expect(job.archiveOnFinish).toBe(true);
+    expect(job.workspaceId).toBeNull();
+    expect(job.workspaceName).toBeNull();
   });
 
   it("accepts a direct-agent job with a daily window", () => {
@@ -239,6 +241,16 @@ describe("managed agent target", () => {
           },
         }),
       },
+      workspaces: {
+        ref: (workspaceId: string) => ({
+          agents: {
+            create: async (options: Record<string, unknown>) => {
+              created.push({ ...options, workspaceId });
+              return { id: "agent_new" };
+            },
+          },
+        }),
+      },
     };
     return { paseo, created, archived, sent };
   };
@@ -319,6 +331,63 @@ describe("managed agent target", () => {
     expect(result.status).toBe("launched");
     expect(archived).toEqual(["agent_old"]);
     expect(created).toHaveLength(1);
+  });
+
+  it("keeps reusing an agent in its bound workspace even when cwd differs", async () => {
+    const job = managedJob({ cwd: "/work/elsewhere" });
+    job.workspaceId = "ws_1";
+    job.workspaceName = "Ops";
+    const { result, created, sent } = await run(job, [
+      existing({ workspaceId: "ws_1", cwd: "/work/original" }),
+    ]);
+    expect(result.status).toBe("launched");
+    expect(created).toHaveLength(0);
+    expect(sent).toEqual([{ id: "agent_old", text: "Reply OK" }]);
+  });
+
+  it("replaces an expired managed agent inside the same workspace", async () => {
+    const job = managedJob();
+    job.workspaceId = "ws_1";
+    job.workspaceName = "Ops";
+    const { result, created, archived } = await run(job, [
+      existing({
+        workspaceId: "ws_1",
+        createdAt: new Date(Date.now() - 2 * DAY).toISOString(),
+      }),
+    ]);
+    expect(result.status).toBe("launched");
+    expect(archived).toEqual(["agent_old"]);
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ workspaceId: "ws_1" });
+    expect(created[0]?.cwd).toBeUndefined();
+  });
+
+  it("rotates a managed agent that lives in another workspace", async () => {
+    const job = managedJob();
+    job.workspaceId = "ws_1";
+    const { result, created, archived } = await run(job, [
+      existing({ workspaceId: "ws_old" }),
+    ]);
+    expect(result.status).toBe("launched");
+    expect(archived).toEqual(["agent_old"]);
+    expect(created[0]).toMatchObject({ workspaceId: "ws_1" });
+  });
+
+  it("creates a new-target agent inside the bound workspace", async () => {
+    const job = JobSchema.parse({
+      id: "job_ws",
+      name: "Workspace job",
+      mode: "agent",
+      schedule: { kind: "every", everyMs: 60_000 },
+      agentPrompt: "Reply OK",
+      workspaceId: "ws_1",
+      workspaceName: "Ops",
+      target: { kind: "new", provider: "pi/test-model" },
+    });
+    const { result, created } = await run(job, []);
+    expect(result.status).toBe("launched");
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ workspaceId: "ws_1", prompt: "Reply OK" });
   });
 });
 

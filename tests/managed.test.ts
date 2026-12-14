@@ -71,6 +71,17 @@ describe("managed rotation", () => {
     );
   });
 
+  it("rotates when a bound job's workspace differs, and ignores cwd inside that workspace", () => {
+    const bound = { ...options, workspaceId: "ws_1" };
+    expect(managedRotationReason({ ...base, workspaceId: "ws_1", cwd: "/other" }, bound)).toBeNull();
+    expect(
+      managedRotationReason({ ...base, workspaceId: "ws_2" }, bound),
+    ).toMatch(/workspace changed/u);
+    expect(managedRotationReason({ ...base, workspaceId: undefined }, bound)).toMatch(
+      /workspace changed/u,
+    );
+  });
+
   it("rotates when the period label changed", () => {
     expect(
       managedRotationReason(base, { ...options, period: "2026-12-14" }),

@@ -40,6 +40,7 @@ import {
   type RunRecord,
   type RunStatus,
   type UpdateCheckResult,
+  type WorkspaceSummary,
 } from "../shared/contracts";
 
 /**
@@ -252,6 +253,10 @@ function targetText(job: Job): string {
   return job.target.provider
     ? `${managed}${job.target.provider}${model}`
     : "no agent selected";
+}
+
+function workspaceLabel(workspace: WorkspaceSummary): string {
+  return workspace.title?.trim() || workspace.name;
 }
 
 function firstLine(value: string | null): string | null {
@@ -935,6 +940,7 @@ function DoormanScreen({ theme, host, layout, params }: PluginScreenProps) {
             profiles={setupQuery.data?.profiles ?? []}
             providers={setupQuery.data?.providers ?? []}
             projects={setupQuery.data?.projects ?? []}
+            workspaces={setupQuery.data?.workspaces ?? []}
             home={setupQuery.data?.home ?? ""}
             setupError={setupQuery.data?.errors.join("\n") ?? null}
             onCancel={() => setEditing(null)}
@@ -1153,6 +1159,13 @@ function Detail({
         ) : null}
         <SettingLine label="Runs in" value={job.cwd || "daemon working directory"} styles={styles} />
         <SettingLine label="Window" value={windowText(job.window)} styles={styles} />
+        {job.target.kind !== "agent" ? (
+          <SettingLine
+            label="Workspace"
+            value={job.workspaceId ? job.workspaceName || job.workspaceId : "Auto (Paseo picks one per new agent)"}
+            styles={styles}
+          />
+        ) : null}
         <SettingLine label="Agent" value={targetText(job)} styles={styles} />
         <SettingLine label="Timeout" value={formatDuration(job.timeoutMs)} styles={styles} />
         {(job.schedule.kind === "cron" || job.window) && job.timeZone ? (
@@ -1263,6 +1276,8 @@ function defaultJob(): Job {
     agentPrompt: "",
     agentTitle: "",
     cwd: "",
+    workspaceId: null,
+    workspaceName: null,
     env: {},
     timeoutMs: 300_000,
     target: { kind: "new", provider: "pi" },
@@ -1290,7 +1305,7 @@ function envText(env: Record<string, string>): string {
     .join("\n");
 }
 
-type FormView = "form" | "script" | "project" | "profile";
+type FormView = "form" | "script" | "project" | "workspace" | "profile";
 
 function JobForm({
   job,
@@ -1299,6 +1314,7 @@ function JobForm({
   profiles,
   providers,
   projects,
+  workspaces,
   home,
   setupError,
   onCancel,
@@ -1310,6 +1326,7 @@ function JobForm({
   profiles: ProfileSummary[];
   providers: ProviderSummary[];
   projects: ProjectSummary[];
+  workspaces: WorkspaceSummary[];
   home: string;
   setupError: string | null;
   onCancel: () => void;
@@ -1349,6 +1366,7 @@ function JobForm({
   const [onlyScripts, setOnlyScripts] = useState(true);
   const [agentSearch, setAgentSearch] = useState("");
   const [agentFilter, setAgentFilter] = useState<string>("all");
+  const [workspaceSearch, setWorkspaceSearch] = useState("");
 
   const patch = (value: Partial<Job>) => setDraft((current) => ({ ...current, ...value }));
 
@@ -1438,6 +1456,16 @@ function JobForm({
   const chooseProject = (project: ProjectSummary) => {
     patch({ cwd: project.path });
     setPathText(project.path);
+    setView("form");
+  };
+
+  const currentWorkspace =
+    draft.workspaceId !== null ? workspaces.find((workspace) => workspace.id === draft.workspaceId) ?? null : null;
+  const chooseWorkspace = (workspace: WorkspaceSummary | null) => {
+    patch({
+      workspaceId: workspace ? workspace.id : null,
+      workspaceName: workspace ? workspaceLabel(workspace) : null,
+    });
     setView("form");
   };
 
@@ -1599,6 +1627,8 @@ function JobForm({
       env: parseEnv(envValue),
       cwd: draft.cwd.trim(),
       timeZone: draft.timeZone.trim(),
+      workspaceId: draft.workspaceId ?? null,
+      workspaceName: draft.workspaceId ? draft.workspaceName ?? draft.workspaceId : null,
       schedule,
       window,
       target,
@@ -1728,6 +1758,77 @@ function JobForm({
           </Pressable>
         ))}
         {projects.length === 0 ? <Text style={styles.muted}>No projects on this host.</Text> : null}
+      </Modal.Content>
+    );
+  }
+
+  if (view === "workspace") {
+    const query = workspaceSearch.trim().toLowerCase();
+    const visibleWorkspaces = workspaces.filter(
+      (workspace) =>
+        query === "" ||
+        [workspaceLabel(workspace), workspace.name, workspace.directory, workspace.projectName].some(
+          (value) => value?.toLowerCase().includes(query),
+        ),
+    );
+    return (
+      <Modal.Content>
+        <Pressable accessibilityRole="button" onPress={() => setView("form")} style={styles.back}>
+          <Text style={styles.muted}>‹ Back</Text>
+        </Pressable>
+        <Text style={styles.section}>WORKSPACE</Text>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => chooseWorkspace(null)}
+          style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}
+        >
+          <View style={styles.row}>
+            <Text style={styles.text}>Auto</Text>
+            <View style={styles.grow} />
+            {draft.workspaceId === null ? <Text style={styles.small}>selected</Text> : null}
+          </View>
+          <Text style={styles.small}>
+            Paseo picks a workspace per new agent (previous behaviour)
+          </Text>
+        </Pressable>
+        <TextInput
+          value={workspaceSearch}
+          onChangeText={setWorkspaceSearch}
+          placeholder="Search workspaces…"
+          placeholderTextColor={styles.muted.color}
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={styles.input}
+        />
+        {visibleWorkspaces.map((workspace) => (
+          <Pressable
+            key={workspace.id}
+            accessibilityRole="button"
+            onPress={() => chooseWorkspace(workspace)}
+            style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}
+          >
+            <View style={styles.row}>
+              <Icon name="FolderGit2" size={14} color={theme.colors.foregroundMuted} />
+              <Text style={styles.text} numberOfLines={1}>
+                {workspaceLabel(workspace)}
+              </Text>
+              <View style={styles.grow} />
+              {workspace.id === draft.workspaceId ? (
+                <Text style={styles.small}>selected</Text>
+              ) : null}
+            </View>
+            <Text style={styles.small} numberOfLines={1}>
+              {workspace.projectName}
+              {workspace.directory ? ` · ${workspace.directory}` : ""}
+            </Text>
+          </Pressable>
+        ))}
+        {workspaces.length === 0 ? (
+          <Text style={styles.muted}>No workspaces on this host.</Text>
+        ) : null}
+        {workspaces.length > 0 && visibleWorkspaces.length === 0 ? (
+          <Text style={styles.muted}>No workspaces match “{workspaceSearch}”.</Text>
+        ) : null}
       </Modal.Content>
     );
   }
@@ -1941,6 +2042,41 @@ function JobForm({
           <Text style={styles.small}>Change</Text>
         </Pressable>
       </View>
+
+      {draft.target.kind !== "agent" ? (
+        <View style={styles.field}>
+          <Text style={styles.label}>Workspace</Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setView("workspace")}
+            style={styles.pickerRow}
+          >
+            <Icon name="FolderGit2" size={14} color={theme.colors.foregroundMuted} />
+            <View style={styles.grow}>
+              <Text style={styles.text} numberOfLines={1}>
+                {currentWorkspace
+                  ? workspaceLabel(currentWorkspace)
+                  : draft.workspaceId
+                    ? draft.workspaceName || draft.workspaceId
+                    : "Auto"}
+              </Text>
+              <Text style={styles.small} numberOfLines={1}>
+                {draft.workspaceId
+                  ? currentWorkspace?.directory ||
+                    currentWorkspace?.projectName ||
+                    "all agents of this job stay in this workspace"
+                  : "Paseo picks a workspace per new agent"}
+              </Text>
+            </View>
+            <Text style={styles.small}>Change</Text>
+          </Pressable>
+          <Text style={styles.small}>
+            {draft.workspaceId
+              ? "New and managed agents are created inside this workspace. When a managed agent expires, the next one replaces it in the same workspace."
+              : "Choose a workspace to keep every agent of this job together. Jobs saved before this option stay on Auto."}
+          </Text>
+        </View>
+      ) : null}
 
       {draft.mode === "script" ? (
         <View style={styles.field}>
@@ -2287,7 +2423,8 @@ function JobForm({
             </View>
             <Text style={styles.small}>
               Creates one agent for this period and reuses it. Titles look like
-              “Nightly · 2026-12-13”; an expired agent is archived before the next one starts.
+              “Nightly · 2026-12-13”; an expired agent is archived and replaced by a fresh
+              session in the same workspace.
             </Text>
           </>
         ) : null}

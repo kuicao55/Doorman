@@ -96,6 +96,14 @@ export const JobSchema = z.object({
   agentTitle: z.string().default(""),
   /** Working directory. Empty means the daemon's working directory. Supports `${VAR}`. */
   cwd: z.string().default(""),
+  /**
+   * Paseo workspace this job's agents live in. When set, new and managed targets create their
+   * agents inside it instead of letting Paseo make a new workspace per agent. `null` keeps the
+   * old behaviour; existing jobs stay `null` until the user binds one.
+   */
+  workspaceId: z.string().nullable().default(null),
+  /** The workspace's display name at the time it was chosen. */
+  workspaceName: z.string().nullable().default(null),
   /** Extra environment variables for the script. Values support `${VAR}`. */
   env: z.record(z.string(), z.string()).default({}),
   timeoutMs: z.number().int().min(1_000).max(3_600_000).default(300_000),
@@ -246,6 +254,17 @@ export const ProjectSummarySchema = z.object({
 });
 export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
 
+/** A Paseo workspace on this host that a job can keep all of its agents in. */
+export const WorkspaceSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  title: z.string().nullable(),
+  directory: z.string().nullable(),
+  projectId: z.string(),
+  projectName: z.string(),
+});
+export type WorkspaceSummary = z.infer<typeof WorkspaceSummarySchema>;
+
 export const SetupRpc = defineRpc({
   name: "doorman.setup",
   input: z.object({}),
@@ -253,6 +272,7 @@ export const SetupRpc = defineRpc({
     profiles: z.array(ProfileSummarySchema),
     providers: z.array(ProviderSummarySchema),
     projects: z.array(ProjectSummarySchema),
+    workspaces: z.array(WorkspaceSummarySchema),
     home: z.string(),
     /** Read failures (for example an unreachable host), shown in the editor. */
     errors: z.array(z.string()),

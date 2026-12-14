@@ -16,6 +16,7 @@ export interface ManagedAgentLike {
   createdAt: string;
   provider: string;
   cwd: string;
+  workspaceId?: string;
   labels?: Record<string, string>;
   lastUsage?: ManagedUsageLike | null;
 }
@@ -25,6 +26,8 @@ export interface ManagedRotationOptions {
   provider: string;
   /** The resolved working directory a new agent would get. */
   cwd: string;
+  /** The workspace the job is bound to, or null when Paseo picks a workspace per agent. */
+  workspaceId?: string | null;
   /** The label this period's agent should carry, e.g. `2026-12-13`. */
   period: string;
   maxAgeMs: number | null;
@@ -79,7 +82,12 @@ export function managedRotationReason(
   if (agent.provider !== options.provider) {
     return `provider changed to ${options.provider}`;
   }
-  if (agent.cwd !== options.cwd) {
+  const workspaceId = options.workspaceId ?? null;
+  if (workspaceId !== null) {
+    if (agent.workspaceId !== workspaceId) {
+      return `workspace changed to ${workspaceId}`;
+    }
+  } else if (agent.cwd !== options.cwd) {
     return `working directory changed to ${options.cwd}`;
   }
   const agentPeriod = agent.labels?.["doorman/period"];

@@ -80,7 +80,10 @@ execute on the client device that happens to be viewing the screen.
   profile copies its full configuration. Choosing the same model again is not required: type a
   `provider/model` under Advanced for anything the picker does not list. The target can be a new
   agent per run, a **managed agent** reused for a day/week/month until it ages out or fills its
-  context window, or one existing agent.
+  context window, or one existing agent. A job can also be bound to one Paseo **workspace**:
+  every new or managed agent it creates lives inside that workspace, and a managed rotation
+  replaces the agent session in the same workspace. Jobs saved before this option keep
+  **Auto** (Paseo creates a workspace per new agent) until you edit them and pick one.
 - **Check update** — in the header. It asks the Paseo CLI for the latest Git revision; when there
   is a newer one, **Update now** installs it and Paseo reloads the plugin.
 
@@ -166,6 +169,17 @@ press **Run now**. Empty or missing trigger file → `quiet`. Non-empty → a ne
 how one exported job document can follow a repository path that differs per machine.
 **Export** shows the jobs as JSON. **Import** accepts either `{"jobs": [...]}` or a bare array.
 
+### Job workspace
+
+A job has optional `workspaceId` and `workspaceName` fields. When `workspaceId` is set, `new`
+and `managed` targets create their agents with `paseo.workspaces.ref(id).agents.create(...)`
+instead of `paseo.agents.create(...)`, so every run and every rotated managed session stays in
+that one workspace. Managed rotation checks the agent's workspace rather than its working
+directory while bound. Archive/delete the workspace later and the next launch fails with
+`launch_failed` until you pick another workspace or set it back to Auto. When `workspaceId` is
+`null` (the default, and what existing jobs keep), behaviour is unchanged: Paseo creates a
+workspace for each new agent. `agent` targets are unaffected.
+
 ### Agent targets
 
 - `{ "kind": "new", "profileId": "<id>" }` — create an agent from a saved Paseo profile. Doorman
@@ -219,8 +233,10 @@ how one exported job document can follow a repository path that differs per mach
   launch can report `No Paseo connection yet`; opening the app once fixes it. Quiet and failed
   runs never need a connection.
 - Job settings are host-scoped: each daemon has its own copy. Use Export/Import to move them.
-- Rotating a managed agent archives the conversation, not the workspace Paseo created for it.
-  Archived conversations are hidden by default but remain searchable history.
+- Rotating a managed agent archives the old agent session. In Auto mode its workspace (created
+  by Paseo for that agent) is not archived; when the job is bound to a workspace, rotation only
+  changes the agent session inside that workspace. Archived conversations are hidden by default
+  but remain searchable history.
 
 ## Development
 

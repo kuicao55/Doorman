@@ -357,9 +357,8 @@ async function createAgent(
   title: string,
   options: CreateManagedOptions,
 ): Promise<string> {
-  const handle = await paseo.agents.create({
+  const base = {
     config: resolved.config,
-    cwd: resolved.agentCwd,
     prompt,
     title,
     labels: { "doorman/job": job.id, ...options.labels },
@@ -367,7 +366,21 @@ async function createAgent(
     // Paseo schedules archive their run when it finishes; do the same so repeated runs do not
     // leave a conversation behind. Managed agents must survive their first turn to be reused.
     autoArchive: options.autoArchive,
-  });
+  };
+
+  if (job.workspaceId) {
+    try {
+      const handle = await paseo.workspaces.ref(job.workspaceId).agents.create(base);
+      return handle.id;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `Could not create an agent in workspace ${job.workspaceName || job.workspaceId}: ${message}`,
+      );
+    }
+  }
+
+  const handle = await paseo.agents.create({ ...base, cwd: resolved.agentCwd });
   return handle.id;
 }
 
@@ -423,6 +436,7 @@ async function launchManagedAgent(
     ? managedRotationReason(newest, {
         provider: resolved.config.provider,
         cwd: resolved.agentCwd,
+        workspaceId: job.workspaceId,
         period,
         maxAgeMs: target.maxAgeMs,
         rotateAtContextPercent: target.rotateAtContextPercent,
