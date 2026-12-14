@@ -70,8 +70,11 @@ execute on the client device that happens to be viewing the screen.
 - **Job detail** — status, recent 20 runs (one thin bar per run), run output, script, project,
   agent, and timeout. **Run now** runs the gate immediately.
 - **New job** — name, what each run does, project, script (with a file browser on the daemon host),
-  schedule, and agent. Choosing a `.py`, `.sh`, `.js`, or `.rb` file sets its interpreter
-  automatically. Advanced holds the environment, timeout, time zone, and custom provider/model.
+  schedule, and agent. The script editor has two modes: **Script file** keeps the chosen path in
+  Script and only extra flags in Arguments; a `.py`, `.sh`, `.js`, or `.rb` file picks its
+  interpreter automatically (override it in the optional Interpreter field). **Command** runs an
+  arbitrary executable with its arguments. Advanced holds the environment, timeout, time zone,
+  and custom provider/model.
 - **Agent picker** — search saved Paseo profiles or any enabled provider's models, grouped by
   provider (Claude, Codex, Pi, Cursor, …). Picking a model stores `provider` + `model`; picking a
   profile copies its full configuration. Choosing the same model again is not required: type a

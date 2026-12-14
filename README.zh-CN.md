@@ -61,8 +61,10 @@ paseo plugin update doorman
 - **任务详情** — 状态、最近 20 次运行（每次一根细条）、运行输出、脚本或 prompt、项目、
   agent、时间窗和超时。**Run now** 立即跑一次。
 - **新建任务** — 名称、每次运行做什么、项目、脚本（可在 daemon 主机上浏览文件）、计划、
-  agent。选 `.py`、`.sh`、`.js` 或 `.rb` 会自动配上解释器。Advanced 里放环境变量、超时、
-  时区和自定义 provider/model。
+  agent。脚本有两种编辑方式：**Script file** 把选中的脚本路径留在 Script 里，Arguments 只
+  填额外参数；`.py`、`.sh`、`.js`、`.rb` 会自动选解释器（可在选填的 Interpreter 里改）。
+  **Command** 用来直接填任意可执行命令和参数。Advanced 里放环境变量、超时、时区和自定义
+  provider/model。
 - **Agent 选择器** — 搜索 Paseo 里保存的 profile，或任意已启用 provider 的模型，按
   provider 分组（Claude、Codex、Pi、Cursor……）。选模型会保存 `provider` + `model`；选
   profile 会复制完整的 profile 配置。列表里没有的，可以在 Advanced 里直接填

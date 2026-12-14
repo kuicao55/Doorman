@@ -277,6 +277,33 @@ function interpreterFor(path: string): string | null {
   return null;
 }
 
+interface ScriptFileDraft {
+  path: string;
+  /** Empty when the interpreter is inferred from the file extension. */
+  interpreter: string;
+  extraArgs: string[];
+}
+
+/**
+ * Reads a script-file job back into the form. Jobs saved by Browse store the interpreter in
+ * `command` and the script path as the first argument; older jobs may store the path in
+ * `command` itself.
+ */
+function scriptFileFromJob(job: { command: string; args: string[] }): ScriptFileDraft | null {
+  const first = job.args[0];
+  if (first !== undefined) {
+    const detected = interpreterFor(first);
+    if (detected && job.command.trim() === detected) {
+      return { path: first, interpreter: "", extraArgs: job.args.slice(1) };
+    }
+    return null;
+  }
+  if (interpreterFor(job.command)) {
+    return { path: job.command, interpreter: "", extraArgs: [] };
+  }
+  return null;
+}
+
 /* --------------------------------------------------------------------------------------------
  * Styles
  * ------------------------------------------------------------------------------------------ */
@@ -1290,7 +1317,16 @@ function JobForm({
 }) {
   const browseRpc = useRpc(BrowseRpc);
   const [draft, setDraft] = useState<Job>(job);
-  const [argsText, setArgsText] = useState(job.args.join("\n"));
+  const initialScript = scriptFileFromJob(job);
+  const [scriptMode, setScriptMode] = useState<"file" | "command">(
+    initialScript || (!job.command.trim() && job.args.length === 0) ? "file" : "command",
+  );
+  const [scriptPath, setScriptPath] = useState(initialScript?.path ?? "");
+  const [scriptInterpreter, setScriptInterpreter] = useState(initialScript?.interpreter ?? "");
+  const [commandText, setCommandText] = useState(job.command);
+  const [argsText, setArgsText] = useState(
+    (initialScript ? initialScript.extraArgs : job.args).join("\n"),
+  );
   const [envValue, setEnvValue] = useState(envText(job.env));
   const [repeatText, setRepeatText] = useState(
     job.schedule.kind === "every" ? String(Math.round(job.schedule.everyMs / 60_000)) : "30",
@@ -1352,15 +1388,22 @@ function JobForm({
   };
 
   const chooseScript = (path: string) => {
-    const interpreter = interpreterFor(path);
-    if (interpreter) {
-      patch({ command: interpreter, args: [path] });
-      setArgsText(path);
-    } else {
-      patch({ command: path, args: [] });
-      setArgsText("");
-    }
+    setScriptMode("file");
+    setScriptPath(path);
+    setScriptInterpreter("");
     setView("form");
+  };
+
+  const switchScriptMode = (mode: "file" | "command") => {
+    if (mode === "command" && scriptMode === "file") {
+      setCommandText(
+        scriptInterpreter.trim() || interpreterFor(scriptPath) || scriptPath || commandText,
+      );
+    }
+    if (mode === "file" && scriptMode === "command" && !scriptPath && interpreterFor(commandText)) {
+      setScriptPath(commandText);
+    }
+    setScriptMode(mode);
   };
 
   const selectedProfileId = isModelTarget(draft.target) ? draft.target.profileId : undefined;
@@ -1500,10 +1543,32 @@ function JobForm({
       window = { startMinute, endMinute };
     }
 
-    const args = argsText
+    const extraArgs = argsText
       .split("\n")
       .map((line) => line.trim())
       .filter(Boolean);
+    let command = draft.command.trim();
+    let args = draft.args;
+    if (draft.mode === "script") {
+      if (scriptMode === "file") {
+        const path = scriptPath.trim();
+        if (!path) {
+          setError("Choose a script file or enter its path");
+          return;
+        }
+        const interpreter = scriptInterpreter.trim() || interpreterFor(path) || "";
+        if (interpreter) {
+          command = interpreter;
+          args = [path, ...extraArgs];
+        } else {
+          command = path;
+          args = extraArgs;
+        }
+      } else {
+        command = commandText.trim();
+        args = extraArgs;
+      }
+    }
     let target: JobTarget = draft.target;
     if (target.kind === "agent") {
       if (!target.id.trim()) {
@@ -1527,7 +1592,7 @@ function JobForm({
     const next: Job = {
       ...draft,
       name: draft.name.trim() || "Untitled job",
-      command: draft.command.trim(),
+      command,
       args,
       agentPrompt: draft.agentPrompt.trim(),
       agentTitle: draft.agentTitle.trim(),
@@ -1621,7 +1686,8 @@ function JobForm({
           ))}
         </View>
         <Text style={styles.small}>
-          Choosing a .py, .sh, .js or .rb file sets the matching interpreter for you.
+          Choosing a file fills the Script path and picks its interpreter. Extra arguments stay
+          in Arguments.
         </Text>
       </Modal.Content>
     );
@@ -1879,26 +1945,82 @@ function JobForm({
       {draft.mode === "script" ? (
         <View style={styles.field}>
           <Text style={styles.label}>Script</Text>
-          <View style={styles.row}>
-            <TextInput
-              value={draft.command}
-              onChangeText={(command) => patch({ command })}
-              placeholder="/path/to/gate.py or python3"
-              placeholderTextColor={styles.muted.color}
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={[styles.input, styles.grow]}
+          <View style={styles.wrap}>
+            <Choice
+              label="Script file"
+              active={scriptMode === "file"}
+              onPress={() => switchScriptMode("file")}
+              styles={styles}
             />
-            <Button label="Browse" onPress={() => void openScriptPicker()} styles={styles} />
+            <Choice
+              label="Command"
+              active={scriptMode === "command"}
+              onPress={() => switchScriptMode("command")}
+              styles={styles}
+            />
           </View>
-          <Field
-            label="Arguments · one per line"
-            value={argsText}
-            onChange={setArgsText}
-            placeholder="--flag"
-            multiline
-            styles={styles}
-          />
+          {scriptMode === "file" ? (
+            <>
+              <View style={styles.row}>
+                <TextInput
+                  value={scriptPath}
+                  onChangeText={setScriptPath}
+                  placeholder="/path/to/script.py"
+                  placeholderTextColor={styles.muted.color}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[styles.input, styles.grow]}
+                />
+                <Button label="Browse" onPress={() => void openScriptPicker()} styles={styles} />
+              </View>
+              <Field
+                label="Arguments · optional, one per line"
+                value={argsText}
+                onChange={setArgsText}
+                placeholder="--flag"
+                multiline
+                styles={styles}
+              />
+              <Field
+                label="Interpreter · optional, inferred from the file"
+                value={scriptInterpreter}
+                onChange={setScriptInterpreter}
+                placeholder={
+                  scriptPath
+                    ? interpreterFor(scriptPath) ?? "run the file directly"
+                    : "python3"
+                }
+                styles={styles}
+              />
+              <Text style={styles.small}>
+                The script path stays in Script; Arguments holds only extra flags. A .py, .sh,
+                .js or .rb file picks its interpreter automatically.
+              </Text>
+            </>
+          ) : (
+            <>
+              <TextInput
+                value={commandText}
+                onChangeText={setCommandText}
+                placeholder="/path/to/script.py or python3"
+                placeholderTextColor={styles.muted.color}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={styles.input}
+              />
+              <Field
+                label="Arguments · one per line"
+                value={argsText}
+                onChange={setArgsText}
+                placeholder="--flag"
+                multiline
+                styles={styles}
+              />
+              <Text style={styles.small}>
+                The command and its arguments are executed directly, without a shell.
+              </Text>
+            </>
+          )}
           <Field
             label="Prompt · optional"
             value={draft.agentPrompt}
