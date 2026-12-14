@@ -71,6 +71,30 @@ describe("managed rotation", () => {
     );
   });
 
+  it("matches a slash-qualified target against Paseo's split provider and model", () => {
+    const slashOptions = {
+      ...options,
+      provider: "pi/magpie/group/auto-deepseek-stable",
+    };
+    expect(
+      managedRotationReason(
+        {
+          ...base,
+          provider: "pi",
+          model: "magpie/group/auto-deepseek-stable",
+          lastUsage: { contextWindowMaxTokens: 1_000, contextWindowUsedTokens: 100 },
+        },
+        slashOptions,
+      ),
+    ).toBeNull();
+    expect(
+      managedRotationReason(
+        { ...base, provider: "pi", model: "magpie/group/other-model" },
+        slashOptions,
+      ),
+    ).toBe("model changed to magpie/group/auto-deepseek-stable");
+  });
+
   it("rotates when a bound job's workspace differs, and ignores cwd inside that workspace", () => {
     const bound = { ...options, workspaceId: "ws_1" };
     expect(managedRotationReason({ ...base, workspaceId: "ws_1", cwd: "/other" }, bound)).toBeNull();

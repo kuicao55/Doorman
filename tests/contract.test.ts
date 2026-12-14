@@ -274,6 +274,16 @@ describe("managed agent target", () => {
     expect(sent).toEqual([{ id: "agent_old", text: "Reply OK" }]);
   });
 
+  it("reuses an agent whose provider and model Paseo reports separately", async () => {
+    const { result, created, sent } = await run(managedJob(), [
+      existing({ provider: "pi", model: "test-model" }),
+    ]);
+    expect(result.status).toBe("launched");
+    expect(result.agentId).toBe("agent_old");
+    expect(created).toHaveLength(0);
+    expect(sent).toEqual([{ id: "agent_old", text: "Reply OK" }]);
+  });
+
   it("creates a period-named agent that survives its first turn", async () => {
     const { result, created } = await run(managedJob(), []);
     expect(result.status).toBe("launched");

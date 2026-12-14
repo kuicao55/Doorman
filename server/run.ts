@@ -435,6 +435,7 @@ async function launchManagedAgent(
   const reason = newest
     ? managedRotationReason(newest, {
         provider: resolved.config.provider,
+        model: (resolved.config as { model?: string | null }).model ?? null,
         cwd: resolved.agentCwd,
         workspaceId: job.workspaceId,
         period,
